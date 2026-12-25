@@ -1,0 +1,31 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Node / pnpm
+node_modules/
+dist/
+.vite/
+*.local
+
+# Tauri build outputs & vendored FFmpeg bundle artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/binaries/
+apps/desktop/src-tauri/vendor/
+apps/desktop/src-tauri/tauri.ffmpeg.conf.json
+
+# OS & IDE
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Test & temp media outputs
+/tmp_test_outputs/
+*.mp4
+*.mov
+*.wav
+*.mp3
+*.aac
+*.flac

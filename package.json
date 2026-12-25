@@ -1,0 +1,17 @@
+{
+  "name": "video-expert-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "pnpm --filter desktop tauri dev",
+    "dev:web": "pnpm --filter desktop dev",
+    "prepare:ffmpeg": "node scripts/prepare-ffmpeg-bundle.mjs",
+    "verify:bundle": "node scripts/verify-bundle.mjs",
+    "build": "pnpm prepare:ffmpeg && VE_USE_BUNDLED_FFMPEG=1 pnpm --filter desktop tauri build --config src-tauri/tauri.ffmpeg.conf.json && pnpm verify:bundle",
+    "build:web": "pnpm --filter desktop build",
+    "typecheck": "pnpm --filter desktop typecheck",
+    "test:rust": "cargo test --workspace",
+    "clippy": "cargo clippy --workspace --all-targets",
+    "check": "pnpm typecheck && pnpm clippy"
+  }
+}

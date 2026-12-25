@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "VideoExpert",
+  "version": "0.1.0",
+  "identifier": "com.videoexpert.studio",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "VideoExpert — 专业跨平台视频剪辑工作室",
+        "width": 1480,
+        "height": 920,
+        "minWidth": 1120,
+        "minHeight": 700,
+        "resizable": true,
+        "backgroundColor": "#0D0E12"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}

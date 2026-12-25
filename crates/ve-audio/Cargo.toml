@@ -1,0 +1,12 @@
+[package]
+name = "ve-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ve-core = { path = "../ve-core" }
+cpal.workspace = true
+ringbuf.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

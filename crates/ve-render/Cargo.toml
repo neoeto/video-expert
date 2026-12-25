@@ -1,0 +1,16 @@
+[package]
+name = "ve-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ve-core = { path = "../ve-core" }
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+cosmic-text.workspace = true
+tiny-skia.workspace = true
+lru.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

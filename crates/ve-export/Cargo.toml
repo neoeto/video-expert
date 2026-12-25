@@ -1,0 +1,14 @@
+[package]
+name = "ve-export"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ve-core = { path = "../ve-core" }
+ve-audio = { path = "../ve-audio" }
+ve-media = { path = "../ve-media" }
+ve-render = { path = "../ve-render" }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true

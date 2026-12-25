@@ -1,0 +1,21 @@
+[package]
+name = "ve-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ve-core = { path = "../ve-core" }
+ve-audio = { path = "../ve-audio" }
+ve-render = { path = "../ve-render" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+lru.workspace = true
+uuid.workspace = true
+image.workspace = true
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

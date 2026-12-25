@@ -1,0 +1,392 @@
+import { useState } from "react";
+import {
+  Film,
+  Image as ImageIcon,
+  Layers,
+  Music,
+  Palette,
+  Plus,
+  Type,
+  Upload,
+} from "lucide-react";
+import { useEditorStore } from "../../store/editorStore";
+import type { ColorGrading, TextContent, TransitionKind } from "../../types/editor";
+import { formatDurationShort, formatFileSize } from "../../utils/timecode";
+
+type BinTab = "media" | "text" | "transitions" | "filters";
+
+const TEXT_PRESETS: Array<{ label: string; desc: string; preset: Partial<TextContent> }> = [
+  {
+    label: "标准白字字幕",
+    desc: "清晰黑边 + 半透底栏",
+    preset: {
+      text: "在此输入字幕内容",
+      fontSize: 58,
+      colorRgba: [1, 1, 1, 1],
+      strokeColorRgba: [0, 0, 0, 0.9],
+      strokeWidth: 4,
+      bgColorRgba: [0, 0, 0, 0.45],
+    },
+  },
+  {
+    label: "主标题 · 醒目大字",
+    desc: "96px 粗描边开场标题",
+    preset: {
+      text: "精彩开场标题",
+      fontSize: 96,
+      colorRgba: [1, 0.96, 0.82, 1],
+      strokeColorRgba: [0.08, 0.08, 0.12, 1],
+      strokeWidth: 7,
+      bgColorRgba: [0, 0, 0, 0],
+    },
+  },
+  {
+    label: "赛博霓虹青",
+    desc: "电光青字 + 深蓝胶囊",
+    preset: {
+      text: "VIDEO EXPERT",
+      fontSize: 72,
+      colorRgba: [0, 0.85, 1, 1],
+      strokeColorRgba: [0, 0.2, 0.35, 1],
+      strokeWidth: 5,
+      bgColorRgba: [0.05, 0.1, 0.2, 0.72],
+    },
+  },
+  {
+    label: "高亮黄字综艺",
+    desc: "短视频高频强调样式",
+    preset: {
+      text: "重点高能时刻！",
+      fontSize: 78,
+      colorRgba: [1, 0.84, 0.08, 1],
+      strokeColorRgba: [0.1, 0.06, 0, 1],
+      strokeWidth: 6,
+      bgColorRgba: [0, 0, 0, 0],
+    },
+  },
+];
+
+const TRANSITION_LIST: Array<{ kind: TransitionKind; name: string; desc: string }> = [
+  { kind: "crossDissolve", name: "叠化 Cross Dissolve", desc: "经典平滑融合过渡" },
+  { kind: "wipeLeft", name: "左擦除 Wipe Left", desc: "柔和羽化从右向左擦入" },
+  { kind: "wipeRight", name: "右擦除 Wipe Right", desc: "柔和羽化从左向右擦入" },
+  { kind: "slideLeft", name: "左推入 Slide Left", desc: "紧凑动感横向推动" },
+  { kind: "slideRight", name: "右推入 Slide Right", desc: "反向横向画面推入" },
+  { kind: "zoomIn", name: "缩放叠化 Zoom In", desc: "镜头推进动感转场" },
+];
+
+const FILTER_PRESETS: Array<{ name: string; badge: string; color: ColorGrading }> = [
+  {
+    name: "原始还原",
+    badge: "Default",
+    color: {
+      exposure: 0,
+      brightness: 0,
+      contrast: 0,
+      saturation: 0,
+      temperature: 0,
+      tint: 0,
+      vignette: 0,
+      sharpen: 0,
+      lutPath: null,
+      lutIntensity: 1,
+    },
+  },
+  {
+    name: "电影青橙",
+    badge: "Teal & Orange",
+    color: {
+      exposure: 0.05,
+      brightness: -0.02,
+      contrast: 0.22,
+      saturation: 0.14,
+      temperature: 0.28,
+      tint: -0.1,
+      vignette: 0.3,
+      sharpen: 0.15,
+      lutPath: null,
+      lutIntensity: 1,
+    },
+  },
+  {
+    name: "温暖日系",
+    badge: "Warm Film",
+    color: {
+      exposure: 0.15,
+      brightness: 0.05,
+      contrast: -0.08,
+      saturation: -0.12,
+      temperature: 0.35,
+      tint: 0.08,
+      vignette: 0.15,
+      sharpen: 0,
+      lutPath: null,
+      lutIntensity: 1,
+    },
+  },
+  {
+    name: "赛博冷调",
+    badge: "Cyber Cold",
+    color: {
+      exposure: 0,
+      brightness: -0.03,
+      contrast: 0.28,
+      saturation: 0.25,
+      temperature: -0.42,
+      tint: 0.22,
+      vignette: 0.35,
+      sharpen: 0.2,
+      lutPath: null,
+      lutIntensity: 1,
+    },
+  },
+  {
+    name: "高反差黑白",
+    badge: "Noir B&W",
+    color: {
+      exposure: 0.05,
+      brightness: 0,
+      contrast: 0.42,
+      saturation: -1.0,
+      temperature: 0,
+      tint: 0,
+      vignette: 0.45,
+      sharpen: 0.25,
+      lutPath: null,
+      lutIntensity: 1,
+    },
+  },
+];
+
+export function MediaBin() {
+  const [tab, setTab] = useState<BinTab>("media");
+  const project = useEditorStore((s) => s.project);
+  const thumbnails = useEditorStore((s) => s.thumbnails);
+  const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const importMediaDialog = useEditorStore((s) => s.importMediaDialog);
+  const addAssetToTimeline = useEditorStore((s) => s.addAssetToTimeline);
+  const addTextClipAtPlayhead = useEditorStore((s) => s.addTextClipAtPlayhead);
+  const dispatchEdit = useEditorStore((s) => s.dispatchEdit);
+  const openExportModal = useEditorStore((s) => s.openExportModal);
+  const showToast = useEditorStore((s) => s.showToast);
+
+  const assets = project ? Object.values(project.assets) : [];
+
+  const applyTransition = async (kind: TransitionKind) => {
+    if (!selectedClipId) {
+      showToast("请先在时间轴选中一个视频片段再应用转场", "info");
+      return;
+    }
+    const ok = await dispatchEdit({
+      type: "updateClipTransition",
+      clipId: selectedClipId,
+      transitionIn: { kind, durationUs: 600_000 },
+    });
+    if (ok) showToast("已为选中片段添加入场转场 (0.6s)", "success");
+  };
+
+  const applyFilter = async (color: ColorGrading, name: string) => {
+    if (!selectedClipId) {
+      showToast("请先选中一个视频或图片片段再应用滤镜", "info");
+      return;
+    }
+    const ok = await dispatchEdit({
+      type: "updateClipColor",
+      clipId: selectedClipId,
+      color,
+    });
+    if (ok) showToast(`已应用调色预设：${name}`, "success");
+  };
+
+  const tabs: Array<{ id: BinTab; label: string; icon: typeof Film }> = [
+    { id: "media", label: "素材", icon: Film },
+    { id: "text", label: "文字", icon: Type },
+    { id: "transitions", label: "转场", icon: Layers },
+    { id: "filters", label: "滤镜", icon: Palette },
+  ];
+
+  return (
+    <aside className="w-[310px] shrink-0 bg-studio-panel border-r border-studio-border flex flex-col overflow-hidden">
+      {/* Category Tab Strip */}
+      <div className="flex border-b border-studio-border px-2 pt-2 gap-1">
+        {tabs.map((t) => {
+          const Icon = t.icon;
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-t-md border-b-2 transition ${
+                active
+                  ? "text-[#00D1FF] border-[#00D1FF] bg-studio-elevated/60"
+                  : "text-studio-muted border-transparent hover:text-studio-text"
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Tab Body */}
+      <div className="flex-1 overflow-y-auto p-3">
+        {tab === "media" && (
+          <div className="flex flex-col gap-3">
+            <button
+              onClick={() => void importMediaDialog()}
+              className="w-full py-2.5 px-3 rounded-lg border border-dashed border-[#00D1FF]/50 bg-[#00D1FF]/5 hover:bg-[#00D1FF]/15 text-[#00D1FF] text-xs font-medium flex items-center justify-center gap-2 transition"
+            >
+              <Upload className="w-4 h-4" />
+              导入视频 / 音频 / 图片素材
+            </button>
+
+            {assets.length === 0 ? (
+              <div className="text-center py-12 px-4 text-studio-muted text-xs leading-relaxed">
+                <Film className="w-8 h-8 mx-auto mb-2 opacity-30" />
+                暂无素材，点击上方按钮导入 MP4 / MOV / WAV / MP3 / PNG，
+                <br />
+                导入后可一键加入时间轴或提取音频。
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5">
+                {assets.map((asset) => {
+                  const thumb = thumbnails[asset.id];
+                  return (
+                    <div
+                      key={asset.id}
+                      className="group rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 overflow-hidden flex flex-col transition"
+                    >
+                      <div className="relative aspect-video bg-[#0A0B0F] flex items-center justify-center overflow-hidden">
+                        {thumb ? (
+                          <img
+                            src={thumb}
+                            alt={asset.name}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : asset.kind === "audio" ? (
+                          <Music className="w-7 h-7 text-emerald-400/70" />
+                        ) : asset.kind === "image" ? (
+                          <ImageIcon className="w-7 h-7 text-sky-400/70" />
+                        ) : (
+                          <Film className="w-7 h-7 text-studio-muted/50" />
+                        )}
+
+                        <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono text-white">
+                          {formatDurationShort(asset.durationUs)}
+                        </span>
+
+                        {/* Hover Quick Actions */}
+                        <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-1.5">
+                          <button
+                            onClick={() => void addAssetToTimeline(asset.id)}
+                            className="p-1.5 rounded-full bg-[#00D1FF] text-[#081018] hover:scale-105 transition"
+                            title="添加到时间轴播放头位置"
+                          >
+                            <Plus className="w-4 h-4" />
+                          </button>
+                          {asset.hasAudio && (
+                            <button
+                              onClick={() =>
+                                openExportModal("audio", {
+                                  assetId: asset.id,
+                                  startUs: null,
+                                  durationUs: null,
+                                })
+                              }
+                              className="p-1.5 rounded-full bg-emerald-500 text-[#05180D] hover:scale-105 transition"
+                              title="提取并导出此素材的音频文件"
+                            >
+                              <Music className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="p-1.5">
+                        <div
+                          className="text-[11px] font-medium text-studio-text truncate"
+                          title={asset.name}
+                        >
+                          {asset.name}
+                        </div>
+                        <div className="text-[10px] text-studio-muted flex items-center justify-between mt-0.5">
+                          <span>
+                            {asset.width > 0 ? `${asset.width}×${asset.height}` : "纯音频"}
+                          </span>
+                          <span>{formatFileSize(asset.fileSizeBytes)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === "text" && (
+          <div className="flex flex-col gap-2">
+            <p className="text-[11px] text-studio-muted mb-1">
+              点击模板即可在当前播放头处插入 GPU 栅格化中文花字字幕：
+            </p>
+            {TEXT_PRESETS.map((item) => (
+              <button
+                key={item.label}
+                onClick={() => void addTextClipAtPlayhead(item.preset)}
+                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-amber-400/60 hover:bg-studio-hover transition"
+              >
+                <div className="text-xs font-semibold text-amber-300 flex items-center justify-between">
+                  <span>{item.label}</span>
+                  <Plus className="w-3.5 h-3.5 opacity-70" />
+                </div>
+                <div className="text-[11px] text-studio-muted mt-1">{item.desc}</div>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {tab === "transitions" && (
+          <div className="flex flex-col gap-2">
+            <p className="text-[11px] text-studio-muted mb-1">
+              选中相邻的后一段视频片段，点击应用实时 WGSL GPU 转场：
+            </p>
+            {TRANSITION_LIST.map((tr) => (
+              <button
+                key={tr.kind}
+                onClick={() => void applyTransition(tr.kind)}
+                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 hover:bg-studio-hover transition"
+              >
+                <div className="text-xs font-medium text-studio-text">{tr.name}</div>
+                <div className="text-[11px] text-studio-muted mt-0.5">{tr.desc}</div>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {tab === "filters" && (
+          <div className="flex flex-col gap-2">
+            <p className="text-[11px] text-studio-muted mb-1">
+              选中视频/图片片段，一键应用 GPU 实时调色风格（可在右侧检视器精调）：
+            </p>
+            {FILTER_PRESETS.map((fp) => (
+              <button
+                key={fp.name}
+                onClick={() => void applyFilter(fp.color, fp.name)}
+                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 hover:bg-studio-hover transition flex items-center justify-between"
+              >
+                <div>
+                  <div className="text-xs font-medium text-studio-text">{fp.name}</div>
+                  <div className="text-[10px] font-mono text-studio-muted mt-0.5">
+                    {fp.badge}
+                  </div>
+                </div>
+                <Palette className="w-4 h-4 text-[#00D1FF]/70" />
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}
