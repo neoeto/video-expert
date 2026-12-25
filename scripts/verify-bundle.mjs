@@ -15,6 +15,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
 function findAppBundle() {
+  if (process.env.VE_APP_BUNDLE_PATH) {
+    const explicit = path.resolve(ROOT, process.env.VE_APP_BUNDLE_PATH);
+    if (fs.existsSync(explicit)) return explicit;
+    throw new Error(`VE_APP_BUNDLE_PATH not found: ${explicit}`);
+  }
   const candidates = [
     path.join(ROOT, "target/release/bundle/macos/VideoExpert.app"),
     path.join(ROOT, "apps/desktop/src-tauri/target/release/bundle/macos/VideoExpert.app"),

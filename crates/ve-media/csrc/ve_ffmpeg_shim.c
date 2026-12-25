@@ -26,12 +26,14 @@ struct VeVideoDecoder {
 };
 
 static int64_t pts_to_us(int64_t pts, AVRational tb) {
+    AVRational us_tb = { 1, 1000000 };
     if (pts == AV_NOPTS_VALUE) return 0;
-    return av_rescale_q(pts, tb, (AVRational){1, 1000000});
+    return av_rescale_q(pts, tb, us_tb);
 }
 
 static int64_t us_to_pts(int64_t us, AVRational tb) {
-    return av_rescale_q(us, (AVRational){1, 1000000}, tb);
+    AVRational us_tb = { 1, 1000000 };
+    return av_rescale_q(us, us_tb, tb);
 }
 
 VeVideoDecoder *ve_video_decoder_open(const char *path, uint32_t max_width, uint32_t max_height) {
