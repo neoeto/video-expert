@@ -12,10 +12,25 @@ use crate::time::TimeUs;
 const MIN_CLIP_DURATION_US: TimeUs = 50_000; // 50ms
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipMoveItem {
+    pub clip_id: String,
+    pub target_track_id: String,
+    pub new_start_us: TimeUs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum EditCommand {
+    RenameProject {
+        name: String,
+    },
     ImportAsset {
         asset: MediaAsset,
+    },
+    RelinkAsset {
+        asset_id: String,
+        new_path: String,
     },
     RemoveAsset {
         asset_id: String,
@@ -54,19 +69,46 @@ pub enum EditCommand {
         target_track_id: String,
         new_start_us: TimeUs,
     },
+    MoveClips {
+        moves: Vec<ClipMoveItem>,
+    },
     TrimClip {
         clip_id: String,
         new_start_us: TimeUs,
         new_duration_us: TimeUs,
         new_source_in_us: TimeUs,
     },
+    RippleTrimHead {
+        clip_id: String,
+        playhead_us: TimeUs,
+    },
+    RippleTrimTail {
+        clip_id: String,
+        playhead_us: TimeUs,
+    },
     SplitClip {
         clip_id: String,
+        split_time_us: TimeUs,
+    },
+    SplitAllAtTime {
         split_time_us: TimeUs,
     },
     DeleteClip {
         clip_id: String,
         ripple: bool,
+    },
+    DeleteClips {
+        clip_ids: Vec<String>,
+        ripple: bool,
+    },
+    PasteClips {
+        clips: Vec<Clip>,
+        target_start_us: TimeUs,
+    },
+    FreezeFrame {
+        clip_id: String,
+        freeze_time_us: TimeUs,
+        duration_us: TimeUs,
     },
     /// Extract embedded audio from a video clip onto an independent audio track,
     /// muting/detaching audio on the source video clip in one atomic undoable step.
@@ -76,6 +118,10 @@ pub enum EditCommand {
     SetClipSpeed {
         clip_id: String,
         speed: f64,
+    },
+    SetClipReversed {
+        clip_id: String,
+        reversed: bool,
     },
     UpdateClipTransform {
         clip_id: String,
@@ -314,8 +360,32 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
     let mut result = EditResult::default();
 
     match cmd {
+        EditCommand::RenameProject { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidParams(
+                    "project name cannot be empty".into(),
+                ));
+            }
+            project.name = trimmed.to_string();
+        }
+
         EditCommand::ImportAsset { asset } => {
             project.assets.insert(asset.id.clone(), asset);
+        }
+
+        EditCommand::RelinkAsset { asset_id, new_path } => {
+            let trimmed = new_path.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidParams(
+                    "relink path cannot be empty".into(),
+                ));
+            }
+            let asset = project
+                .assets
+                .get_mut(&asset_id)
+                .ok_or(CoreError::AssetNotFound(asset_id))?;
+            asset.path = trimmed.to_string();
         }
 
         EditCommand::RemoveAsset { asset_id } => {
@@ -493,6 +563,29 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
             project.timeline.tracks[dst_ti].sort_clips();
         }
 
+        EditCommand::MoveClips { moves } => {
+            for item in moves {
+                let Some((src_ti, src_ci)) = project.find_clip_mut(&item.clip_id) else {
+                    return Err(CoreError::ClipNotFound(item.clip_id));
+                };
+                ensure_track_unlocked(&project.timeline.tracks[src_ti])?;
+                let dst_ti = project
+                    .timeline
+                    .tracks
+                    .iter()
+                    .position(|t| t.id == item.target_track_id)
+                    .ok_or(CoreError::TrackNotFound(item.target_track_id))?;
+                ensure_track_unlocked(&project.timeline.tracks[dst_ti])?;
+
+                let mut clip = project.timeline.tracks[src_ti].clips.remove(src_ci);
+                clip.timeline_start_us = item.new_start_us.max(0);
+                project.timeline.tracks[dst_ti].clips.push(clip);
+            }
+            for track in &mut project.timeline.tracks {
+                track.sort_clips();
+            }
+        }
+
         EditCommand::TrimClip {
             clip_id,
             new_start_us,
@@ -513,6 +606,89 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
             clip.timeline_start_us = new_start_us.max(0);
             clip.duration_us = new_duration_us;
             clip.source_in_us = new_source_in_us.max(0);
+            project.timeline.tracks[ti].sort_clips();
+        }
+
+        EditCommand::RippleTrimHead {
+            clip_id,
+            playhead_us,
+        } => {
+            let (ti, ci) = project
+                .find_clip_mut(&clip_id)
+                .ok_or(CoreError::ClipNotFound(clip_id))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti])?;
+
+            let orig = &project.timeline.tracks[ti].clips[ci];
+            let start = orig.timeline_start_us;
+            let end = orig.timeline_end_us();
+            if playhead_us <= start || playhead_us >= end - MIN_CLIP_DURATION_US {
+                return Err(CoreError::InvalidSplitTime {
+                    split_time_us: playhead_us,
+                    start_us: start,
+                    end_us: end,
+                });
+            }
+            let cut_us = playhead_us - start;
+            let new_source_in = if orig.freeze_frame || orig.reversed {
+                orig.source_in_us
+            } else {
+                orig.source_time_at(playhead_us)
+            };
+
+            let clip = &mut project.timeline.tracks[ti].clips[ci];
+            clip.duration_us -= cut_us;
+            clip.source_in_us = new_source_in;
+            for kfs in clip.keyframes.values_mut() {
+                kfs.retain(|k| k.time_offset_us >= cut_us);
+                for k in kfs.iter_mut() {
+                    k.time_offset_us -= cut_us;
+                }
+            }
+            let target_id = clip.id.clone();
+            for other in &mut project.timeline.tracks[ti].clips {
+                if other.id != target_id && other.timeline_start_us >= end {
+                    other.timeline_start_us = (other.timeline_start_us - cut_us).max(0);
+                }
+            }
+            project.timeline.tracks[ti].sort_clips();
+        }
+
+        EditCommand::RippleTrimTail {
+            clip_id,
+            playhead_us,
+        } => {
+            let (ti, ci) = project
+                .find_clip_mut(&clip_id)
+                .ok_or(CoreError::ClipNotFound(clip_id))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti])?;
+
+            let orig = &project.timeline.tracks[ti].clips[ci];
+            let start = orig.timeline_start_us;
+            let end = orig.timeline_end_us();
+            if playhead_us <= start + MIN_CLIP_DURATION_US || playhead_us >= end {
+                return Err(CoreError::InvalidSplitTime {
+                    split_time_us: playhead_us,
+                    start_us: start,
+                    end_us: end,
+                });
+            }
+            let new_duration = playhead_us - start;
+            let cut_us = end - playhead_us;
+
+            let clip = &mut project.timeline.tracks[ti].clips[ci];
+            if clip.reversed && !clip.freeze_frame {
+                clip.source_in_us += ((cut_us as f64) * clip.speed).round() as TimeUs;
+            }
+            clip.duration_us = new_duration;
+            for kfs in clip.keyframes.values_mut() {
+                kfs.retain(|k| k.time_offset_us <= new_duration);
+            }
+            let target_id = clip.id.clone();
+            for other in &mut project.timeline.tracks[ti].clips {
+                if other.id != target_id && other.timeline_start_us >= end {
+                    other.timeline_start_us = (other.timeline_start_us - cut_us).max(0);
+                }
+            }
             project.timeline.tracks[ti].sort_clips();
         }
 
@@ -572,6 +748,37 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
             result.created_clip_ids.push(right_id);
         }
 
+        EditCommand::SplitAllAtTime { split_time_us } => {
+            let targets: Vec<String> = project
+                .timeline
+                .tracks
+                .iter()
+                .filter(|t| !t.locked)
+                .flat_map(|t| t.clips.iter())
+                .filter(|c| {
+                    split_time_us > c.timeline_start_us + MIN_CLIP_DURATION_US
+                        && split_time_us < c.timeline_end_us() - MIN_CLIP_DURATION_US
+                })
+                .map(|c| c.id.clone())
+                .collect();
+
+            if targets.is_empty() {
+                return Err(CoreError::InvalidParams(
+                    "no unlocked clips intersect playhead".into(),
+                ));
+            }
+            for clip_id in targets {
+                let sub = apply_command(
+                    project,
+                    EditCommand::SplitClip {
+                        clip_id,
+                        split_time_us,
+                    },
+                )?;
+                result.created_clip_ids.extend(sub.created_clip_ids);
+            }
+        }
+
         EditCommand::DeleteClip { clip_id, ripple } => {
             let (ti, ci) = project
                 .find_clip_mut(&clip_id)
@@ -593,6 +800,144 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
                     }
                 }
             }
+        }
+
+        EditCommand::DeleteClips { clip_ids, ripple } => {
+            if clip_ids.is_empty() {
+                return Err(CoreError::InvalidParams("no clips specified".into()));
+            }
+            // Delete from latest timeline position first so ripple shifts stay consistent
+            let mut located: Vec<(TimeUs, String)> = Vec::new();
+            for cid in clip_ids {
+                if let Some((track, clip)) = project.find_clip(&cid) {
+                    ensure_track_unlocked(track)?;
+                    located.push((clip.timeline_start_us, cid));
+                }
+            }
+            located.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, cid) in located {
+                apply_command(
+                    project,
+                    EditCommand::DeleteClip {
+                        clip_id: cid,
+                        ripple,
+                    },
+                )?;
+            }
+        }
+
+        EditCommand::PasteClips {
+            clips,
+            target_start_us,
+        } => {
+            if clips.is_empty() {
+                return Err(CoreError::InvalidParams("clipboard is empty".into()));
+            }
+            let min_start = clips
+                .iter()
+                .map(|c| c.timeline_start_us)
+                .min()
+                .unwrap_or(0);
+            let base_start = target_start_us.max(0);
+
+            for orig in clips {
+                let mut pasted = orig;
+                pasted.id = Uuid::new_v4().to_string();
+                pasted.timeline_start_us =
+                    base_start + (pasted.timeline_start_us - min_start).max(0);
+                pasted.linked_clip_id = None;
+                let req_kind = match pasted.kind {
+                    ClipKind::Audio => TrackKind::Audio,
+                    ClipKind::Text => TrackKind::Text,
+                    ClipKind::Video | ClipKind::Image => TrackKind::Video,
+                };
+                let (track_idx, created_track_id) = find_or_create_track(
+                    project,
+                    None,
+                    req_kind,
+                    pasted.timeline_start_us,
+                    pasted.duration_us,
+                );
+                if result.created_track_id.is_none() {
+                    result.created_track_id = created_track_id;
+                }
+                result.created_clip_ids.push(pasted.id.clone());
+                let track = &mut project.timeline.tracks[track_idx];
+                ensure_track_unlocked(track)?;
+                track.clips.push(pasted);
+                track.sort_clips();
+            }
+        }
+
+        EditCommand::FreezeFrame {
+            clip_id,
+            freeze_time_us,
+            duration_us,
+        } => {
+            let freeze_dur = duration_us.max(MIN_CLIP_DURATION_US);
+            let (ti, ci) = project
+                .find_clip_mut(&clip_id)
+                .ok_or(CoreError::ClipNotFound(clip_id.clone()))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti])?;
+
+            let orig = project.timeline.tracks[ti].clips[ci].clone();
+            if orig.kind != ClipKind::Video && orig.kind != ClipKind::Image {
+                return Err(CoreError::InvalidParams(
+                    "only video or image clips support freeze frame".into(),
+                ));
+            }
+            let start = orig.timeline_start_us;
+            let end = orig.timeline_end_us();
+            let clamped_time = freeze_time_us.clamp(start, end);
+            let frozen_src_us = orig.source_time_at(clamped_time);
+
+            let mut freeze_clip = orig.clone();
+            freeze_clip.id = Uuid::new_v4().to_string();
+            freeze_clip.name = format!("{} (定格)", orig.name);
+            freeze_clip.duration_us = freeze_dur;
+            freeze_clip.source_in_us = frozen_src_us;
+            freeze_clip.speed = 1.0;
+            freeze_clip.reversed = false;
+            freeze_clip.freeze_frame = true;
+            freeze_clip.audio_detached = true;
+            freeze_clip.linked_clip_id = None;
+            freeze_clip.transition_in = None;
+            freeze_clip.keyframes.clear();
+
+            if clamped_time > start + MIN_CLIP_DURATION_US
+                && clamped_time < end - MIN_CLIP_DURATION_US
+            {
+                // Split into left + freeze + shifted right
+                let split_res = apply_command(
+                    project,
+                    EditCommand::SplitClip {
+                        clip_id: orig.id.clone(),
+                        split_time_us: clamped_time,
+                    },
+                )?;
+                let right_id = split_res.created_clip_ids[0].clone();
+                freeze_clip.timeline_start_us = clamped_time;
+
+                for c in &mut project.timeline.tracks[ti].clips {
+                    if c.id == right_id || c.timeline_start_us >= clamped_time {
+                        c.timeline_start_us += freeze_dur;
+                    }
+                }
+                result.created_clip_ids.push(freeze_clip.id.clone());
+                result.created_clip_ids.push(right_id);
+            } else {
+                // Insert immediately after clip end and ripple later clips
+                freeze_clip.timeline_start_us = end;
+                for c in &mut project.timeline.tracks[ti].clips {
+                    if c.timeline_start_us >= end {
+                        c.timeline_start_us += freeze_dur;
+                    }
+                }
+                result.created_clip_ids.push(freeze_clip.id.clone());
+            }
+
+            project.timeline.tracks[ti].clips.push(freeze_clip);
+            project.timeline.tracks[ti].sort_clips();
         }
 
         EditCommand::DetachAudio { clip_id } => {
@@ -648,6 +993,8 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
                 keyframes: Default::default(),
                 audio_detached: false,
                 linked_clip_id: Some(src_clip.id.clone()),
+                reversed: src_clip.reversed,
+                freeze_frame: false,
             };
 
             let (audio_ti, created_track_id) = find_or_create_track(
@@ -684,6 +1031,20 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
             clip.duration_us = ((source_span as f64) / speed)
                 .round()
                 .max(MIN_CLIP_DURATION_US as f64) as TimeUs;
+        }
+
+        EditCommand::SetClipReversed { clip_id, reversed } => {
+            let (ti, ci) = project
+                .find_clip_mut(&clip_id)
+                .ok_or(CoreError::ClipNotFound(clip_id))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti])?;
+            let clip = &mut project.timeline.tracks[ti].clips[ci];
+            if clip.freeze_frame {
+                return Err(CoreError::InvalidParams(
+                    "freeze frame clip cannot be reversed".into(),
+                ));
+            }
+            clip.reversed = reversed;
         }
 
         EditCommand::UpdateClipTransform { clip_id, transform } => {
@@ -1140,5 +1501,137 @@ mod tests {
         history.undo(&mut project).unwrap();
         assert_eq!(project.timeline.markers.len(), 1);
         assert_eq!(project.timeline.markers[0].label, "高潮");
+    }
+
+    #[test]
+    fn freeze_frame_reverse_ripple_and_batch_paste_commands() {
+        use crate::model::{MediaAsset, MediaKind};
+        use crate::time::FrameRate;
+
+        let mut project = Project::new("V03Test");
+        let mut history = CommandHistory::default();
+
+        let asset = MediaAsset {
+            id: "a1".into(),
+            name: "clip.mp4".into(),
+            path: "/tmp/clip.mp4".into(),
+            kind: MediaKind::Video,
+            duration_us: 10_000_000,
+            width: 1920,
+            height: 1080,
+            fps: Some(FrameRate::FPS_30),
+            has_video: true,
+            has_audio: true,
+            audio_channels: 2,
+            sample_rate: 48_000,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            file_size_bytes: 1000,
+        };
+        history
+            .execute(&mut project, EditCommand::ImportAsset { asset })
+            .unwrap();
+        let c1 = history
+            .execute(
+                &mut project,
+                EditCommand::AddClipFromAsset {
+                    asset_id: "a1".into(),
+                    track_id: None,
+                    timeline_start_us: 0,
+                },
+            )
+            .unwrap()
+            .created_clip_ids[0]
+            .clone();
+
+        // Reverse clip: source time at t=2s of 10s clip should be 8s
+        history
+            .execute(
+                &mut project,
+                EditCommand::SetClipReversed {
+                    clip_id: c1.clone(),
+                    reversed: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            project.find_clip(&c1).unwrap().1.source_time_at(2_000_000),
+            8_000_000
+        );
+
+        // Freeze frame at 4s for 2s -> splits clip and inserts 2s freeze clip at 4s..6s
+        let fr = history
+            .execute(
+                &mut project,
+                EditCommand::FreezeFrame {
+                    clip_id: c1.clone(),
+                    freeze_time_us: 4_000_000,
+                    duration_us: 2_000_000,
+                },
+            )
+            .unwrap();
+        let freeze_id = fr.created_clip_ids[0].clone();
+        let freeze_clip = project.find_clip(&freeze_id).unwrap().1;
+        assert!(freeze_clip.freeze_frame);
+        assert_eq!(freeze_clip.timeline_start_us, 4_000_000);
+        assert_eq!(freeze_clip.duration_us, 2_000_000);
+        assert_eq!(freeze_clip.source_time_at(5_500_000), 6_000_000);
+
+        // SplitAllAtTime at 5s splits the freeze clip
+        let sa = history
+            .execute(
+                &mut project,
+                EditCommand::SplitAllAtTime {
+                    split_time_us: 5_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(sa.created_clip_ids.len(), 1);
+
+        // RippleTrimHead & RippleTrimTail
+        history
+            .execute(
+                &mut project,
+                EditCommand::RippleTrimHead {
+                    clip_id: c1.clone(),
+                    playhead_us: 1_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(project.find_clip(&c1).unwrap().1.duration_us, 3_000_000);
+
+        // PasteClips & RenameProject & RelinkAsset
+        let copied = project.find_clip(&c1).unwrap().1.clone();
+        let pasted = history
+            .execute(
+                &mut project,
+                EditCommand::PasteClips {
+                    clips: vec![copied],
+                    target_start_us: 15_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(pasted.created_clip_ids.len(), 1);
+
+        history
+            .execute(
+                &mut project,
+                EditCommand::RenameProject {
+                    name: "新工程名".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(project.name, "新工程名");
+
+        history
+            .execute(
+                &mut project,
+                EditCommand::RelinkAsset {
+                    asset_id: "a1".into(),
+                    new_path: "/new/dir/clip.mp4".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(project.assets["a1"].path, "/new/dir/clip.mp4");
     }
 }

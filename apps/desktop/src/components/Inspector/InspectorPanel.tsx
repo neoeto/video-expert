@@ -2,17 +2,22 @@ import { useRef } from "react";
 import {
   ChevronLeft,
   ChevronRight,
+  Crop,
   Diamond,
   Download,
+  FlipHorizontal2,
+  FlipVertical2,
   FolderOpen,
   Gauge,
   Layers,
   Link2,
   Music,
   Palette,
+  Rewind,
   RotateCcw,
   Scissors,
   Sliders,
+  Snowflake,
   Type,
   Unlink2,
   Volume2,
@@ -243,6 +248,8 @@ export function InspectorPanel() {
   const playheadUs = useEditorStore((s) => s.playheadUs);
   const dispatchEdit = useEditorStore((s) => s.dispatchEdit);
   const detachAudio = useEditorStore((s) => s.detachAudio);
+  const freezeFrameAtPlayhead = useEditorStore((s) => s.freezeFrameAtPlayhead);
+  const toggleReverseSelected = useEditorStore((s) => s.toggleReverseSelected);
   const openExportModal = useEditorStore((s) => s.openExportModal);
   const setPlayhead = useEditorStore((s) => s.setPlayhead);
   const showToast = useEditorStore((s) => s.showToast);
@@ -646,6 +653,12 @@ export function InspectorPanel() {
                       anchorX: 0,
                       anchorY: 0,
                       opacity: 1,
+                      flipH: false,
+                      flipV: false,
+                      cropLeft: 0,
+                      cropRight: 0,
+                      cropTop: 0,
+                      cropBottom: 0,
                     },
                   })
                 }
@@ -761,6 +774,161 @@ export function InspectorPanel() {
                 syncKeyframeOnSlide(["transform.opacity"], v, ck);
               }}
             />
+
+            {/* Flip H/V & Crop */}
+            <div className="pt-2 border-t border-studio-border flex flex-col gap-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-studio-text flex items-center gap-1.5">
+                  <Crop className="w-3.5 h-3.5 text-[#00D1FF]" />
+                  镜像翻转与画面裁剪
+                </span>
+                {(activeClip.transform.cropLeft > 0 ||
+                  activeClip.transform.cropRight > 0 ||
+                  activeClip.transform.cropTop > 0 ||
+                  activeClip.transform.cropBottom > 0) && (
+                  <button
+                    onClick={() =>
+                      void dispatchEdit({
+                        type: "updateClipTransform",
+                        clipId: activeClip.id,
+                        transform: {
+                          ...activeClip.transform,
+                          cropLeft: 0,
+                          cropRight: 0,
+                          cropTop: 0,
+                          cropBottom: 0,
+                        },
+                      })
+                    }
+                    className="text-[10px] text-studio-muted hover:text-[#00D1FF]"
+                  >
+                    重置裁剪
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={() =>
+                    void dispatchEdit({
+                      type: "updateClipTransform",
+                      clipId: activeClip.id,
+                      transform: {
+                        ...activeClip.transform,
+                        flipH: !activeClip.transform.flipH,
+                      },
+                    })
+                  }
+                  className={`py-1.5 px-2 rounded text-[11px] border flex items-center justify-center gap-1.5 transition ${
+                    activeClip.transform.flipH
+                      ? "border-[#00D1FF] bg-[#00D1FF]/15 text-[#00D1FF]"
+                      : "border-studio-border bg-studio-elevated text-studio-muted hover:text-studio-text"
+                  }`}
+                >
+                  <FlipHorizontal2 className="w-3.5 h-3.5" />
+                  水平镜像
+                </button>
+                <button
+                  onClick={() =>
+                    void dispatchEdit({
+                      type: "updateClipTransform",
+                      clipId: activeClip.id,
+                      transform: {
+                        ...activeClip.transform,
+                        flipV: !activeClip.transform.flipV,
+                      },
+                    })
+                  }
+                  className={`py-1.5 px-2 rounded text-[11px] border flex items-center justify-center gap-1.5 transition ${
+                    activeClip.transform.flipV
+                      ? "border-[#00D1FF] bg-[#00D1FF]/15 text-[#00D1FF]"
+                      : "border-studio-border bg-studio-elevated text-studio-muted hover:text-studio-text"
+                  }`}
+                >
+                  <FlipVertical2 className="w-3.5 h-3.5" />
+                  垂直翻转
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <SliderRow
+                  label="左裁 Left"
+                  value={(activeClip.transform.cropLeft ?? 0) * 100}
+                  min={0}
+                  max={85}
+                  step={1}
+                  suffix="%"
+                  coalescePrefix={`cropL:${activeClip.id}`}
+                  onChange={(v, ck) =>
+                    void dispatchEdit(
+                      {
+                        type: "updateClipTransform",
+                        clipId: activeClip.id,
+                        transform: { ...activeClip.transform, cropLeft: v / 100 },
+                      },
+                      { quiet: true, coalesceKey: ck }
+                    )
+                  }
+                />
+                <SliderRow
+                  label="右裁 Right"
+                  value={(activeClip.transform.cropRight ?? 0) * 100}
+                  min={0}
+                  max={85}
+                  step={1}
+                  suffix="%"
+                  coalescePrefix={`cropR:${activeClip.id}`}
+                  onChange={(v, ck) =>
+                    void dispatchEdit(
+                      {
+                        type: "updateClipTransform",
+                        clipId: activeClip.id,
+                        transform: { ...activeClip.transform, cropRight: v / 100 },
+                      },
+                      { quiet: true, coalesceKey: ck }
+                    )
+                  }
+                />
+                <SliderRow
+                  label="上裁 Top"
+                  value={(activeClip.transform.cropTop ?? 0) * 100}
+                  min={0}
+                  max={85}
+                  step={1}
+                  suffix="%"
+                  coalescePrefix={`cropT:${activeClip.id}`}
+                  onChange={(v, ck) =>
+                    void dispatchEdit(
+                      {
+                        type: "updateClipTransform",
+                        clipId: activeClip.id,
+                        transform: { ...activeClip.transform, cropTop: v / 100 },
+                      },
+                      { quiet: true, coalesceKey: ck }
+                    )
+                  }
+                />
+                <SliderRow
+                  label="下裁 Bottom"
+                  value={(activeClip.transform.cropBottom ?? 0) * 100}
+                  min={0}
+                  max={85}
+                  step={1}
+                  suffix="%"
+                  coalescePrefix={`cropB:${activeClip.id}`}
+                  onChange={(v, ck) =>
+                    void dispatchEdit(
+                      {
+                        type: "updateClipTransform",
+                        clipId: activeClip.id,
+                        transform: { ...activeClip.transform, cropBottom: v / 100 },
+                      },
+                      { quiet: true, coalesceKey: ck }
+                    )
+                  }
+                />
+              </div>
+            </div>
 
             {/* Transition In Editor (Video & Image clips) */}
             {(activeClip.kind === "video" || activeClip.kind === "image") && (
@@ -1435,6 +1603,36 @@ export function InspectorPanel() {
                   {sp}x
                 </button>
               ))}
+            </div>
+
+            {/* Reverse & Freeze Frame */}
+            <div className="pt-3 border-t border-studio-border flex flex-col gap-2">
+              <span className="text-[11px] font-semibold text-studio-text">
+                时间特效（倒放 / 定格）
+              </span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  disabled={activeClip.freezeFrame}
+                  onClick={() => void toggleReverseSelected()}
+                  className={`py-2 px-2.5 rounded-md text-xs font-medium border flex items-center justify-center gap-1.5 disabled:opacity-35 transition ${
+                    activeClip.reversed
+                      ? "border-purple-400 bg-purple-500/20 text-purple-200"
+                      : "border-studio-border bg-studio-elevated text-studio-muted hover:text-studio-text"
+                  }`}
+                >
+                  <Rewind className="w-3.5 h-3.5" />
+                  {activeClip.reversed ? "已开启倒放" : "片段倒放"}
+                </button>
+                {activeClip.kind === "video" && (
+                  <button
+                    onClick={() => void freezeFrameAtPlayhead()}
+                    className="py-2 px-2.5 rounded-md text-xs font-medium border border-sky-500/35 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 flex items-center justify-center gap-1.5 transition"
+                  >
+                    <Snowflake className="w-3.5 h-3.5" />
+                    插入定格帧
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}

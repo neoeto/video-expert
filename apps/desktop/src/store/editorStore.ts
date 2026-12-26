@@ -2,11 +2,16 @@ import { create } from "zustand";
 import { api, isTauriRuntime } from "../api/bridge";
 import type {
   Clip,
+  ColorGrading,
   EditCommand,
+  MediaKind,
   Project,
   ProjectSnapshot,
+  RecentProjectEntry,
+  RecoveryInfo,
   TextContent,
   TimeUs,
+  TransitionKind,
   WaveformData,
 } from "../types/editor";
 
@@ -28,18 +33,63 @@ export interface DispatchEditOptions {
   coalesceKey?: string | null;
 }
 
+export type InternalDragPayload =
+  | {
+      kind: "asset";
+      assetId: string;
+      label: string;
+      durationUs: TimeUs;
+      mediaKind: MediaKind;
+    }
+  | {
+      kind: "text";
+      label: string;
+      preset: Partial<TextContent>;
+    }
+  | {
+      kind: "transition";
+      label: string;
+      transitionKind: TransitionKind;
+    }
+  | {
+      kind: "filter";
+      label: string;
+      color: ColorGrading;
+    }
+  | {
+      kind: "lut";
+      label: string;
+      lutSpec: string;
+    };
+
+export interface ActiveInternalDrag {
+  payload: InternalDragPayload;
+  clientX: number;
+  clientY: number;
+}
+
 interface EditorState {
   project: Project | null;
   canUndo: boolean;
   canRedo: boolean;
   durationUs: TimeUs;
+  currentProjectPath: string | null;
+  dirty: boolean;
+  missingAssetIds: string[];
+  recentProjects: RecentProjectEntry[];
+  recoveryInfo: RecoveryInfo | null;
+  relinkModalOpen: boolean;
+
   playheadUs: TimeUs;
   playing: boolean;
   playbackOpId: number;
   selectedClipId: string | null;
+  selectedClipIds: string[];
   selectedTrackId: string | null;
   selectedKeyframe: SelectedKeyframe | null;
   selectedMarkerId: string | null;
+  clipboardClips: Clip[];
+  activeDrag: ActiveInternalDrag | null;
   inspectorTab: InspectorTab;
   zoomPxPerSec: number;
   snapEnabled: boolean;
@@ -61,8 +111,22 @@ interface EditorState {
   showToast: (text: string, kind?: "info" | "success" | "error") => void;
   newProject: (name?: string) => Promise<void>;
   openProjectDialog: () => Promise<void>;
+  openProjectByPath: (path: string) => Promise<void>;
+  saveProject: (saveAs?: boolean) => Promise<void>;
   saveProjectDialog: () => Promise<void>;
+  refreshRecentProjects: () => Promise<void>;
+  restoreAutosave: () => Promise<void>;
+  discardAutosave: () => Promise<void>;
+  autosaveNow: () => Promise<void>;
+  openRelinkModal: () => void;
+  closeRelinkModal: () => void;
+  relinkAssetDialog: (assetId: string) => Promise<void>;
+
   importMediaDialog: () => Promise<void>;
+  importMediaPaths: (
+    paths: string[],
+    dropTarget?: { startUs: TimeUs; trackId?: string | null }
+  ) => Promise<void>;
   dispatchEdit: (
     cmd: EditCommand,
     opts?: boolean | DispatchEditOptions
@@ -71,15 +135,38 @@ interface EditorState {
   redo: () => Promise<void>;
   detachAudio: (clipId: string) => Promise<void>;
   splitAtPlayhead: () => Promise<void>;
+  splitAllAtPlayhead: () => Promise<void>;
+  rippleTrimHead: () => Promise<void>;
+  rippleTrimTail: () => Promise<void>;
+  freezeFrameAtPlayhead: () => Promise<void>;
+  toggleReverseSelected: () => Promise<void>;
   deleteSelected: (ripple?: boolean) => Promise<void>;
+  copySelectedClips: () => void;
+  pasteClipsAtPlayhead: () => Promise<void>;
+  duplicateSelectedClips: () => Promise<void>;
   addMarkerAtPlayhead: (label?: string, color?: string) => Promise<void>;
-  addAssetToTimeline: (assetId: string, startUs?: TimeUs) => Promise<void>;
-  addTextClipAtPlayhead: (preset?: Partial<TextContent>) => Promise<void>;
+  addAssetToTimeline: (
+    assetId: string,
+    startUs?: TimeUs,
+    trackId?: string | null
+  ) => Promise<void>;
+  addTextClipAtPlayhead: (
+    preset?: Partial<TextContent>,
+    startUs?: TimeUs,
+    trackId?: string | null
+  ) => Promise<void>;
+
   selectClip: (clipId: string | null, trackId?: string | null) => void;
+  selectClips: (clipIds: string[], primaryTrackId?: string | null) => void;
+  toggleClipSelection: (clipId: string, trackId?: string | null) => void;
   selectKeyframe: (kf: SelectedKeyframe | null) => void;
   selectMarker: (markerId: string | null) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   deleteSelectedKeyframe: () => Promise<void>;
+  startInternalDrag: (payload: InternalDragPayload, clientX: number, clientY: number) => void;
+  updateInternalDrag: (clientX: number, clientY: number) => void;
+  endInternalDrag: () => void;
+
   setPlayhead: (timeUs: TimeUs) => void;
   setPlaying: (playing: boolean) => void;
   togglePlay: () => Promise<void>;
@@ -94,6 +181,7 @@ interface EditorState {
   ) => void;
   closeExportModal: () => void;
   getSelectedClip: () => Clip | null;
+  getSelectedClips: () => Clip[];
 }
 
 const loadingWaveforms = new Set<string>();
@@ -161,18 +249,52 @@ function createBrowserFallbackProject(): Project {
   };
 }
 
+function findClipUnderPlayhead(
+  project: Project,
+  playheadUs: TimeUs,
+  preferredClip: Clip | null
+): Clip | null {
+  if (
+    preferredClip &&
+    playheadUs > preferredClip.timelineStartUs + 50_000 &&
+    playheadUs < preferredClip.timelineStartUs + preferredClip.durationUs - 50_000
+  ) {
+    return preferredClip;
+  }
+  for (const track of project.timeline.tracks) {
+    if (track.locked) continue;
+    const found = track.clips.find(
+      (c) =>
+        playheadUs > c.timelineStartUs + 50_000 &&
+        playheadUs < c.timelineStartUs + c.durationUs - 50_000
+    );
+    if (found) return found;
+  }
+  return null;
+}
+
 export const useEditorStore = create<EditorState>((set, get) => ({
   project: null,
   canUndo: false,
   canRedo: false,
   durationUs: 0,
+  currentProjectPath: null,
+  dirty: false,
+  missingAssetIds: [],
+  recentProjects: [],
+  recoveryInfo: null,
+  relinkModalOpen: false,
+
   playheadUs: 0,
   playing: false,
   playbackOpId: 0,
   selectedClipId: null,
+  selectedClipIds: [],
   selectedTrackId: null,
   selectedKeyframe: null,
   selectedMarkerId: null,
+  clipboardClips: [],
+  activeDrag: null,
   inspectorTab: "video",
   zoomPxPerSec: 90,
   snapEnabled: true,
@@ -200,15 +322,30 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   applySnapshot(snap) {
+    const validIds = new Set<string>();
+    for (const t of snap.project.timeline.tracks) {
+      for (const c of t.clips) validIds.add(c.id);
+    }
+    const prevSelected = get().selectedClipIds.filter((id) => validIds.has(id));
+    const nextPrimary =
+      prevSelected.length > 0 ? prevSelected[prevSelected.length - 1] : null;
+
     set((s) => ({
       project: snap.project,
       canUndo: snap.canUndo,
       canRedo: snap.canRedo,
       durationUs: snap.durationUs,
+      currentProjectPath: snap.currentProjectPath,
+      dirty: snap.dirty,
+      missingAssetIds: snap.missingAssetIds,
+      selectedClipIds: prevSelected,
+      selectedClipId: nextPrimary,
       renderRevision: s.renderRevision + 1,
     }));
-    // Kick off lazy thumbnails & waveforms for any assets in the project
+
+    const missingSet = new Set(snap.missingAssetIds);
     for (const asset of Object.values(snap.project.assets)) {
+      if (missingSet.has(asset.id)) continue;
       if (asset.hasVideo) {
         void get().ensureThumbnail(asset.id);
       }
@@ -227,10 +364,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return;
     }
     try {
-      const snap = await api.getProjectSnapshot();
+      const [snap, recent, recovery] = await Promise.all([
+        api.getProjectSnapshot(),
+        api.listRecentProjects().catch(() => []),
+        api.getRecoveryInfo().catch(() => null),
+      ]);
       get().applySnapshot(snap);
+      set({ recentProjects: recent, recoveryInfo: recovery });
     } catch (e) {
       get().showToast(`初始化工程失败: ${String(e)}`, "error");
+    }
+  },
+
+  async refreshRecentProjects() {
+    if (!isTauriRuntime()) return;
+    try {
+      const recent = await api.listRecentProjects();
+      set({ recentProjects: recent });
+    } catch {
+      // ignore
     }
   },
 
@@ -242,9 +394,44 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       playing: false,
       playbackOpId: s.playbackOpId + 1,
       selectedClipId: null,
+      selectedClipIds: [],
+      selectedKeyframe: null,
+      selectedMarkerId: null,
+      recoveryInfo: null,
+      relinkModalOpen: false,
     }));
     get().applySnapshot(snap);
     get().showToast("已新建空白工程", "success");
+  },
+
+  async openProjectByPath(path: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      const snap = await api.openProject(path);
+      set((s) => ({
+        playheadUs: 0,
+        playing: false,
+        playbackOpId: s.playbackOpId + 1,
+        selectedClipId: null,
+        selectedClipIds: [],
+        selectedKeyframe: null,
+        selectedMarkerId: null,
+        recoveryInfo: null,
+        relinkModalOpen: snap.missingAssetIds.length > 0,
+      }));
+      get().applySnapshot(snap);
+      void get().refreshRecentProjects();
+      if (snap.missingAssetIds.length > 0) {
+        get().showToast(
+          `工程已加载，但有 ${snap.missingAssetIds.length} 个缺失素材需要重连`,
+          "error"
+        );
+      } else {
+        get().showToast("工程已加载", "success");
+      }
+    } catch (e) {
+      get().showToast(`打开工程失败: ${String(e)}`, "error");
+    }
   },
 
   async openProjectDialog() {
@@ -252,30 +439,134 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     try {
       const path = await api.pickOpenProject();
       if (!path) return;
-      const snap = await api.openProject(path);
-      set((s) => ({
-        playheadUs: 0,
-        playing: false,
-        playbackOpId: s.playbackOpId + 1,
-        selectedClipId: null,
-      }));
-      get().applySnapshot(snap);
-      get().showToast("工程已加载", "success");
+      await get().openProjectByPath(path);
     } catch (e) {
       get().showToast(`打开工程失败: ${String(e)}`, "error");
     }
   },
 
-  async saveProjectDialog() {
+  async saveProject(saveAs = false) {
     if (!isTauriRuntime()) return;
     try {
-      const name = get().project?.name || "untitled";
-      const path = await api.pickSaveProject(name);
+      let path = saveAs ? null : get().currentProjectPath;
+      if (!path) {
+        const name = get().project?.name || "untitled";
+        path = await api.pickSaveProject(name);
+      }
       if (!path) return;
-      await api.saveProject(path);
+      const snap = await api.saveProject(path);
+      get().applySnapshot(snap);
+      void get().refreshRecentProjects();
       get().showToast("工程保存成功", "success");
     } catch (e) {
       get().showToast(`保存失败: ${String(e)}`, "error");
+    }
+  },
+
+  async saveProjectDialog() {
+    await get().saveProject(true);
+  },
+
+  async restoreAutosave() {
+    if (!isTauriRuntime()) return;
+    try {
+      const snap = await api.restoreAutosave();
+      set({
+        recoveryInfo: null,
+        relinkModalOpen: snap.missingAssetIds.length > 0,
+      });
+      get().applySnapshot(snap);
+      get().showToast("已恢复上次自动保存的工程", "success");
+    } catch (e) {
+      get().showToast(`恢复自动保存失败: ${String(e)}`, "error");
+      set({ recoveryInfo: null });
+    }
+  },
+
+  async discardAutosave() {
+    if (isTauriRuntime()) {
+      await api.discardAutosave().catch(() => undefined);
+    }
+    set({ recoveryInfo: null });
+  },
+
+  async autosaveNow() {
+    if (!isTauriRuntime() || !get().dirty) return;
+    await api.autosaveProject().catch(() => undefined);
+  },
+
+  openRelinkModal() {
+    set({ relinkModalOpen: true });
+  },
+
+  closeRelinkModal() {
+    set({ relinkModalOpen: false });
+  },
+
+  async relinkAssetDialog(assetId: string) {
+    if (!isTauriRuntime()) return;
+    const asset = get().project?.assets[assetId];
+    if (!asset) return;
+    try {
+      const picked = await api.pickRelinkFile(asset.name);
+      if (!picked) return;
+      const res = await api.relinkAsset(assetId, picked);
+      // Clear cached thumbnail/waveform for relinked assets so they reload cleanly
+      loadingThumbs.delete(assetId);
+      loadingWaveforms.delete(assetId);
+      set((s) => {
+        const nextThumbs = { ...s.thumbnails };
+        const nextWaves = { ...s.waveforms };
+        delete nextThumbs[assetId];
+        delete nextWaves[assetId];
+        return { thumbnails: nextThumbs, waveforms: nextWaves };
+      });
+      get().applySnapshot(res.snapshot);
+      if (res.snapshot.missingAssetIds.length === 0) {
+        set({ relinkModalOpen: false });
+      }
+      get().showToast(
+        res.relinkedCount > 1
+          ? `已重连 ${res.relinkedCount} 个同目录缺失素材`
+          : `已重连素材：${asset.name}`,
+        "success"
+      );
+    } catch (e) {
+      get().showToast(`重连失败: ${String(e)}`, "error");
+    }
+  },
+
+  async importMediaPaths(paths, dropTarget) {
+    if (!isTauriRuntime()) {
+      get().showToast("请通过 pnpm dev 启动桌面应用以导入本地媒体", "info");
+      return;
+    }
+    if (paths.length === 0) return;
+    try {
+      const existingIds = new Set(Object.keys(get().project?.assets ?? {}));
+      const snap = await api.importMediaFiles(paths);
+      get().applySnapshot(snap);
+
+      const newlyAdded = Object.values(snap.project.assets).filter(
+        (a) => !existingIds.has(a.id)
+      );
+      if (dropTarget && newlyAdded.length > 0) {
+        let cursor = Math.max(0, Math.round(dropTarget.startUs));
+        for (const asset of newlyAdded) {
+          await get().dispatchEdit({
+            type: "addClipFromAsset",
+            assetId: asset.id,
+            trackId: dropTarget.trackId ?? null,
+            timelineStartUs: cursor,
+          });
+          cursor += Math.max(asset.durationUs || 5_000_000, 100_000);
+        }
+        get().showToast(`已导入并落轨 ${newlyAdded.length} 个素材`, "success");
+      } else {
+        get().showToast(`已导入 ${paths.length} 个素材`, "success");
+      }
+    } catch (e) {
+      get().showToast(`导入素材失败: ${String(e)}`, "error");
     }
   },
 
@@ -287,9 +578,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     try {
       const paths = await api.pickMediaFiles();
       if (paths.length === 0) return;
-      const snap = await api.importMediaFiles(paths);
-      get().applySnapshot(snap);
-      get().showToast(`已导入 ${paths.length} 个素材`, "success");
+      await get().importMediaPaths(paths);
     } catch (e) {
       get().showToast(`导入素材失败: ${String(e)}`, "error");
     }
@@ -343,29 +632,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   async splitAtPlayhead() {
-    const { project, playheadUs, selectedClipId } = get();
+    const { project, playheadUs } = get();
     if (!project) return;
-
-    // Prefer selected clip if playhead intersects it; otherwise split the topmost clip under playhead
-    let target: Clip | null = null;
-    if (selectedClipId) {
-      const sel = get().getSelectedClip();
-      if (sel && playheadUs > sel.timelineStartUs && playheadUs < sel.timelineStartUs + sel.durationUs) {
-        target = sel;
-      }
-    }
-    if (!target) {
-      for (const track of project.timeline.tracks) {
-        if (track.locked) continue;
-        const found = track.clips.find(
-          (c) => playheadUs > c.timelineStartUs + 50_000 && playheadUs < c.timelineStartUs + c.durationUs - 50_000
-        );
-        if (found) {
-          target = found;
-          break;
-        }
-      }
-    }
+    const target = findClipUnderPlayhead(project, playheadUs, get().getSelectedClip());
     if (!target) {
       get().showToast("请将播放指针移动到可分割的片段内部", "info");
       return;
@@ -375,6 +644,105 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       clipId: target.id,
       splitTimeUs: Math.round(playheadUs),
     });
+  },
+
+  async splitAllAtPlayhead() {
+    const { playheadUs } = get();
+    const ok = await get().dispatchEdit({
+      type: "splitAllAtTime",
+      splitTimeUs: Math.round(playheadUs),
+    });
+    if (ok) {
+      get().showToast("已全轨分割当前播放头处所有片段 (⇧B)", "success");
+    }
+  },
+
+  async rippleTrimHead() {
+    const { project, playheadUs } = get();
+    if (!project) return;
+    const target = findClipUnderPlayhead(project, playheadUs, get().getSelectedClip());
+    if (!target) {
+      get().showToast("请将播放头置于片段内部以执行波纹削头 (Q)", "info");
+      return;
+    }
+    const ok = await get().dispatchEdit({
+      type: "rippleTrimHead",
+      clipId: target.id,
+      playheadUs: Math.round(playheadUs),
+    });
+    if (ok) {
+      get().setPlayhead(target.timelineStartUs);
+      get().showToast("已波纹削头并自动合拢 (Q)", "success");
+    }
+  },
+
+  async rippleTrimTail() {
+    const { project, playheadUs } = get();
+    if (!project) return;
+    const target = findClipUnderPlayhead(project, playheadUs, get().getSelectedClip());
+    if (!target) {
+      get().showToast("请将播放头置于片段内部以执行波纹去尾 (W)", "info");
+      return;
+    }
+    const ok = await get().dispatchEdit({
+      type: "rippleTrimTail",
+      clipId: target.id,
+      playheadUs: Math.round(playheadUs),
+    });
+    if (ok) {
+      get().showToast("已波纹去尾并自动合拢 (W)", "success");
+    }
+  },
+
+  async freezeFrameAtPlayhead() {
+    const { project, playheadUs } = get();
+    if (!project) return;
+    const sel = get().getSelectedClip();
+    let target: Clip | null = null;
+    if (sel && (sel.kind === "video" || sel.kind === "image")) {
+      target = sel;
+    } else {
+      for (const track of project.timeline.tracks) {
+        if (track.locked || track.kind !== "video") continue;
+        const found = track.clips.find(
+          (c) => playheadUs >= c.timelineStartUs && playheadUs <= c.timelineStartUs + c.durationUs
+        );
+        if (found) {
+          target = found;
+          break;
+        }
+      }
+    }
+    if (!target) {
+      get().showToast("请选中或在视频片段上方放置播放头以插入定格帧", "info");
+      return;
+    }
+    const ok = await get().dispatchEdit({
+      type: "freezeFrame",
+      clipId: target.id,
+      freezeTimeUs: Math.round(playheadUs),
+      durationUs: 2_000_000,
+    });
+    if (ok) {
+      get().showToast("已插入 2.0s 定格帧（可拖动边缘调整时长）", "success");
+    }
+  },
+
+  async toggleReverseSelected() {
+    const clip = get().getSelectedClip();
+    if (!clip || (clip.kind !== "video" && clip.kind !== "audio")) {
+      get().showToast("请先选中一个视频或音频片段", "info");
+      return;
+    }
+    const next = !clip.reversed;
+    const ok = await get().dispatchEdit({
+      type: "setClipReversed",
+      clipId: clip.id,
+      reversed: next,
+    });
+    if (ok) {
+      get().showToast(next ? "已开启倒放（含音频倒放）" : "已恢复正向播放", "success");
+    }
   },
 
   async deleteSelected(ripple = false) {
@@ -395,11 +763,54 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       }
       return;
     }
-    const clipId = get().selectedClipId;
-    if (!clipId) return;
-    const ok = await get().dispatchEdit({ type: "deleteClip", clipId, ripple });
+    const ids = get().selectedClipIds;
+    if (ids.length === 0) return;
+    const ok =
+      ids.length === 1
+        ? await get().dispatchEdit({ type: "deleteClip", clipId: ids[0], ripple })
+        : await get().dispatchEdit({ type: "deleteClips", clipIds: ids, ripple });
     if (ok) {
-      set({ selectedClipId: null, selectedKeyframe: null });
+      set({ selectedClipId: null, selectedClipIds: [], selectedKeyframe: null });
+    }
+  },
+
+  copySelectedClips() {
+    const clips = get().getSelectedClips();
+    if (clips.length === 0) {
+      get().showToast("请先选中至少一个片段再复制", "info");
+      return;
+    }
+    set({ clipboardClips: clips.map((c) => structuredClone(c)) });
+    get().showToast(`已复制 ${clips.length} 个片段 (⌘C)`, "info");
+  },
+
+  async pasteClipsAtPlayhead() {
+    const clips = get().clipboardClips;
+    if (clips.length === 0) {
+      get().showToast("剪贴板为空，请先 ⌘C 复制片段", "info");
+      return;
+    }
+    const ok = await get().dispatchEdit({
+      type: "pasteClips",
+      clips,
+      targetStartUs: Math.round(get().playheadUs),
+    });
+    if (ok) {
+      get().showToast(`已在播放头粘贴 ${clips.length} 个片段 (⌘V)`, "success");
+    }
+  },
+
+  async duplicateSelectedClips() {
+    const clips = get().getSelectedClips();
+    if (clips.length === 0) return;
+    const maxEnd = Math.max(...clips.map((c) => c.timelineStartUs + c.durationUs));
+    const ok = await get().dispatchEdit({
+      type: "pasteClips",
+      clips: clips.map((c) => structuredClone(c)),
+      targetStartUs: maxEnd,
+    });
+    if (ok) {
+      get().showToast(`已复刻 ${clips.length} 个片段 (⌘D)`, "success");
     }
   },
 
@@ -443,12 +854,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
   },
 
-  async addAssetToTimeline(assetId, startUs) {
+  async addAssetToTimeline(assetId, startUs, trackId = null) {
     const targetStart = startUs ?? get().playheadUs;
     const ok = await get().dispatchEdit({
       type: "addClipFromAsset",
       assetId,
-      trackId: null,
+      trackId,
       timelineStartUs: Math.max(0, Math.round(targetStart)),
     });
     if (ok) {
@@ -456,9 +867,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
   },
 
-  async addTextClipAtPlayhead(preset) {
+  async addTextClipAtPlayhead(preset, startUs, trackId = null) {
     const text: TextContent = {
-      text: "双击或在右侧编辑字幕",
+      text: "双击画面或在右侧编辑字幕",
       fontFamily: "PingFang SC",
       fontSize: 64,
       colorRgba: [1, 1, 1, 1],
@@ -472,8 +883,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     };
     await get().dispatchEdit({
       type: "addTextClip",
-      trackId: null,
-      timelineStartUs: Math.max(0, Math.round(get().playheadUs)),
+      trackId,
+      timelineStartUs: Math.max(0, Math.round(startUs ?? get().playheadUs)),
       durationUs: 4_000_000,
       text,
     });
@@ -482,10 +893,49 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   selectClip(clipId, trackId = null) {
     set({
       selectedClipId: clipId,
+      selectedClipIds: clipId ? [clipId] : [],
       selectedTrackId: trackId,
       selectedKeyframe: null,
       selectedMarkerId: null,
     });
+  },
+
+  selectClips(clipIds, primaryTrackId = null) {
+    const unique = Array.from(new Set(clipIds));
+    set({
+      selectedClipIds: unique,
+      selectedClipId: unique.length > 0 ? unique[unique.length - 1] : null,
+      selectedTrackId: primaryTrackId,
+      selectedKeyframe: null,
+      selectedMarkerId: null,
+    });
+  },
+
+  toggleClipSelection(clipId, trackId = null) {
+    const cur = get().selectedClipIds;
+    const exists = cur.includes(clipId);
+    const next = exists ? cur.filter((id) => id !== clipId) : [...cur, clipId];
+    set({
+      selectedClipIds: next,
+      selectedClipId: next.length > 0 ? next[next.length - 1] : null,
+      selectedTrackId: trackId,
+      selectedKeyframe: null,
+      selectedMarkerId: null,
+    });
+  },
+
+  startInternalDrag(payload, clientX, clientY) {
+    set({ activeDrag: { payload, clientX, clientY } });
+  },
+
+  updateInternalDrag(clientX, clientY) {
+    const cur = get().activeDrag;
+    if (!cur) return;
+    set({ activeDrag: { ...cur, clientX, clientY } });
+  },
+
+  endInternalDrag() {
+    set({ activeDrag: null });
   },
 
   setPlayhead(timeUs) {
@@ -601,5 +1051,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       if (found) return found;
     }
     return null;
+  },
+
+  getSelectedClips() {
+    const { project, selectedClipIds } = get();
+    if (!project || selectedClipIds.length === 0) return [];
+    const setIds = new Set(selectedClipIds);
+    const out: Clip[] = [];
+    for (const t of project.timeline.tracks) {
+      for (const c of t.clips) {
+        if (setIds.has(c.id)) out.push(c);
+      }
+    }
+    return out;
   },
 }));

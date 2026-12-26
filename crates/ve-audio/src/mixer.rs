@@ -38,9 +38,17 @@ pub fn mix_audio_block(
         let active_layers = evaluate_audio_mix(project, chunk_time_us);
 
         for layer in active_layers {
+            let block_src_us =
+                ((chunk_frames as f64 * layer.speed / sample_rate as f64) * 1_000_000.0).round()
+                    as TimeUs;
+            let read_start_us = if layer.reversed {
+                (layer.source_time_us - block_src_us).max(0)
+            } else {
+                layer.source_time_us
+            };
             let samples = source.read_stereo_f32(
                 &layer.asset_id,
-                layer.source_time_us,
+                read_start_us,
                 chunk_frames,
                 sample_rate,
                 layer.speed,
@@ -53,9 +61,14 @@ pub fn mix_audio_block(
 
             let available_frames = (samples.len() / 2).min(chunk_frames);
             for i in 0..available_frames {
+                let src_idx = if layer.reversed {
+                    available_frames - 1 - i
+                } else {
+                    i
+                };
                 let dst = (frame_offset + i) * 2;
-                output[dst] += samples[i * 2] * gain_l;
-                output[dst + 1] += samples[i * 2 + 1] * gain_r;
+                output[dst] += samples[src_idx * 2] * gain_l;
+                output[dst + 1] += samples[src_idx * 2 + 1] * gain_r;
             }
         }
 

@@ -45,6 +45,12 @@ export interface Transform2D {
   anchorX: number;
   anchorY: number;
   opacity: number;
+  flipH: boolean;
+  flipV: boolean;
+  cropLeft: number;
+  cropRight: number;
+  cropTop: number;
+  cropBottom: number;
 }
 
 export interface ColorGrading {
@@ -145,6 +151,8 @@ export interface Clip {
   keyframes: Record<string, Keyframe[]>;
   audioDetached: boolean;
   linkedClipId: string | null;
+  reversed: boolean;
+  freezeFrame: boolean;
 }
 
 export interface Track {
@@ -184,6 +192,32 @@ export interface ProjectSnapshot {
   canUndo: boolean;
   canRedo: boolean;
   durationUs: TimeUs;
+  currentProjectPath: string | null;
+  dirty: boolean;
+  missingAssetIds: string[];
+}
+
+export interface RecentProjectEntry {
+  path: string;
+  name: string;
+  lastOpenedMs: number;
+}
+
+export interface RecoveryInfo {
+  projectName: string;
+  originalPath: string | null;
+  savedAtMs: number;
+}
+
+export interface RelinkResult {
+  snapshot: ProjectSnapshot;
+  relinkedCount: number;
+}
+
+export interface ClipMoveItem {
+  clipId: string;
+  targetTrackId: string;
+  newStartUs: TimeUs;
 }
 
 export interface WaveformData {
@@ -231,6 +265,8 @@ export interface ExportProgress {
 }
 
 export type EditCommand =
+  | { type: "renameProject"; name: string }
+  | { type: "relinkAsset"; assetId: string; newPath: string }
   | { type: "addTrack"; kind: TrackKind; name?: string | null }
   | { type: "removeTrack"; trackId: string }
   | { type: "renameTrack"; trackId: string; name: string }
@@ -261,6 +297,7 @@ export type EditCommand =
       targetTrackId: string;
       newStartUs: TimeUs;
     }
+  | { type: "moveClips"; moves: ClipMoveItem[] }
   | {
       type: "trimClip";
       clipId: string;
@@ -268,10 +305,22 @@ export type EditCommand =
       newDurationUs: TimeUs;
       newSourceInUs: TimeUs;
     }
+  | { type: "rippleTrimHead"; clipId: string; playheadUs: TimeUs }
+  | { type: "rippleTrimTail"; clipId: string; playheadUs: TimeUs }
   | { type: "splitClip"; clipId: string; splitTimeUs: TimeUs }
+  | { type: "splitAllAtTime"; splitTimeUs: TimeUs }
   | { type: "deleteClip"; clipId: string; ripple: boolean }
+  | { type: "deleteClips"; clipIds: string[]; ripple: boolean }
+  | { type: "pasteClips"; clips: Clip[]; targetStartUs: TimeUs }
+  | {
+      type: "freezeFrame";
+      clipId: string;
+      freezeTimeUs: TimeUs;
+      durationUs: TimeUs;
+    }
   | { type: "detachAudio"; clipId: string }
   | { type: "setClipSpeed"; clipId: string; speed: number }
+  | { type: "setClipReversed"; clipId: string; reversed: boolean }
   | { type: "updateClipTransform"; clipId: string; transform: Transform2D }
   | { type: "updateClipColor"; clipId: string; color: ColorGrading }
   | { type: "updateClipAudio"; clipId: string; audio: AudioSettings }

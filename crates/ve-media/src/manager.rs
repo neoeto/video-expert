@@ -15,6 +15,8 @@ use crate::audio_extract::{WaveformData, compute_waveform_from_pcm};
 use crate::error::{MediaError, MediaResult};
 use crate::ffi::{NativeVideoDecoder, decode_audio_all_f32};
 
+type ThumbnailCacheKey = (String, i64, u32, u32);
+
 struct AssetEntry {
     path: PathBuf,
     kind: MediaKind,
@@ -37,6 +39,8 @@ pub struct MediaManager {
     audio_cache: Mutex<HashMap<(String, u32), Arc<Vec<f32>>>>,
     /// Cached timeline waveform peaks
     waveform_cache: Mutex<HashMap<String, WaveformData>>,
+    /// Cached encoded JPEG thumbnails keyed by (asset_id, 250ms bucket, w, h)
+    thumbnail_cache: Mutex<LruCache<ThumbnailCacheKey, Vec<u8>>>,
     preview_max_dim: (u32, u32),
 }
 
@@ -58,15 +62,26 @@ impl MediaManager {
             image_cache: Mutex::new(HashMap::new()),
             audio_cache: Mutex::new(HashMap::new()),
             waveform_cache: Mutex::new(HashMap::new()),
+            thumbnail_cache: Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
             preview_max_dim: (preview_max_w, preview_max_h),
         }
     }
 
     pub fn register_asset(&self, asset: &MediaAsset) {
+        let new_path = PathBuf::from(&asset.path);
+        let changed = self
+            .assets
+            .lock()
+            .get(&asset.id)
+            .map(|e| e.path != new_path)
+            .unwrap_or(false);
+        if changed {
+            self.unregister_asset(&asset.id);
+        }
         self.assets.lock().insert(
             asset.id.clone(),
             AssetEntry {
-                path: PathBuf::from(&asset.path),
+                path: new_path,
                 kind: asset.kind,
                 has_audio: asset.has_audio,
             },
@@ -82,6 +97,9 @@ impl MediaManager {
         self.audio_cache
             .lock()
             .retain(|(id, _), _| id != asset_id);
+        // Evict stale thumbnails and frames for this asset
+        self.frame_cache.lock().clear();
+        self.thumbnail_cache.lock().clear();
     }
 
     pub fn get_asset_path(&self, asset_id: &str) -> Option<PathBuf> {
@@ -220,6 +238,14 @@ impl MediaManager {
         thumb_w: u32,
         thumb_h: u32,
     ) -> MediaResult<Vec<u8>> {
+        let w = thumb_w.max(16);
+        let h = thumb_h.max(9);
+        let bucket = time_us.max(0) / 250_000;
+        let cache_key = (asset_id.to_string(), bucket, w, h);
+        if let Some(hit) = self.thumbnail_cache.lock().get(&cache_key) {
+            return Ok(hit.clone());
+        }
+
         let is_image = self
             .assets
             .lock()
@@ -234,8 +260,8 @@ impl MediaManager {
             .ok_or_else(|| MediaError::DecodeFailed("invalid RGBA frame dimensions".into()))?;
         let resized = image::imageops::resize(
             &img,
-            thumb_w.max(16),
-            thumb_h.max(9),
+            w,
+            h,
             image::imageops::FilterType::Triangle,
         );
         let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
@@ -243,7 +269,9 @@ impl MediaManager {
         image::DynamicImage::ImageRgb8(rgb)
             .write_to(&mut buf, image::ImageFormat::Jpeg)
             .map_err(|e| MediaError::DecodeFailed(e.to_string()))?;
-        Ok(buf.into_inner())
+        let bytes = buf.into_inner();
+        self.thumbnail_cache.lock().put(cache_key, bytes.clone());
+        Ok(bytes)
     }
 
     /// Adapter returning full-resolution decoded frames for offline export.

@@ -67,6 +67,8 @@ pub struct AudioLayerPlan {
     pub speed: f64,
     pub gain: f32,
     pub pan: f32,
+    #[serde(default)]
+    pub reversed: bool,
 }
 
 pub fn interpolate_keyframes(keyframes: &[Keyframe], local_time_us: TimeUs, default_val: f64) -> f64 {
@@ -178,8 +180,8 @@ pub fn evaluate_audio_mix(project: &Project, time_us: TimeUs) -> Vec<AudioLayerP
                 continue;
             }
             let has_playable_audio = match clip.kind {
-                ClipKind::Audio => true,
-                ClipKind::Video => !clip.audio_detached,
+                ClipKind::Audio => !clip.freeze_frame,
+                ClipKind::Video => !clip.audio_detached && !clip.freeze_frame,
                 ClipKind::Image | ClipKind::Text => false,
             };
             if !has_playable_audio || clip.audio.muted {
@@ -226,6 +228,7 @@ pub fn evaluate_audio_mix(project: &Project, time_us: TimeUs) -> Vec<AudioLayerP
                 speed: clip.speed,
                 gain,
                 pan: clip.audio.pan.clamp(-1.0, 1.0),
+                reversed: clip.reversed,
             });
         }
     }

@@ -25,6 +25,8 @@ pub struct AppState {
     pub compositor: Mutex<Option<GpuCompositor>>,
     pub playback: Mutex<PlaybackState>,
     pub export_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub current_project_path: Mutex<Option<String>>,
+    pub dirty: AtomicBool,
 }
 
 impl AppState {
@@ -50,6 +52,8 @@ impl AppState {
                 stop_flag: None,
             }),
             export_cancels: Mutex::new(HashMap::new()),
+            current_project_path: Mutex::new(None),
+            dirty: AtomicBool::new(false),
         }
     }
 

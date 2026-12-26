@@ -23,6 +23,7 @@ struct CompositeUniforms {
     mask_a: [f32; 4],
     mask_b: [f32; 4],
     lut_params: [f32; 4],
+    crop_rect: [f32; 4],
     flags: [u32; 4],
 }
 
@@ -456,11 +457,18 @@ impl GpuCompositor {
                 0.0,
                 0.0,
             ],
+            crop_rect: [
+                transform.crop_left.clamp(0.0, 0.95),
+                transform.crop_right.clamp(0.0, 0.95),
+                transform.crop_top.clamp(0.0, 0.95),
+                transform.crop_bottom.clamp(0.0, 0.95),
+            ],
             flags: [
                 blend_mode as u32,
                 mask_shape,
                 if lut_enabled { 1u32 } else { 0u32 },
-                0,
+                (if transform.flip_h { 1u32 } else { 0u32 })
+                    | (if transform.flip_v { 2u32 } else { 0u32 }),
             ],
         };
 
@@ -1002,5 +1010,41 @@ mod tests {
         let g = frame.data[1] as i32;
         let b = frame.data[2] as i32;
         assert!((r - g).abs() <= 3 && (g - b).abs() <= 3, "expected grayscale, got ({r},{g},{b})");
+    }
+
+    #[test]
+    fn gpu_compositor_applies_crop_and_flip() {
+        let mut compositor = GpuCompositor::new().expect("wgpu Metal/GPU compositor init");
+        let plan = RenderPlan {
+            time_us: 0,
+            width: 160,
+            height: 90,
+            background_rgba: [0.0, 0.0, 0.0, 1.0],
+            layers: vec![RenderLayer::Video(VideoLayerPlan {
+                clip_id: "c1".into(),
+                asset_id: "red".into(),
+                source_time_us: 0,
+                is_image: false,
+                transform: Transform2D {
+                    crop_left: 0.5,
+                    flip_h: true,
+                    ..Default::default()
+                },
+                color: ColorGrading::default(),
+                blend_mode: BlendMode::Normal,
+                mask: None,
+            })],
+            audio_layers: vec![],
+        };
+
+        let frame = compositor
+            .render_plan(&plan, &SolidProvider, 160, 90)
+            .expect("render cropped frame");
+        // Left half (x=10) is cropped away -> background black (0,0,0)
+        let left_idx = (45 * 160 + 10) * 4;
+        assert_eq!(frame.data[left_idx], 0);
+        // Right half (x=120) remains red (~220,40,40)
+        let right_idx = (45 * 160 + 120) * 4;
+        assert!(frame.data[right_idx] > 200);
     }
 }

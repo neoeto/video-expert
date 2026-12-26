@@ -220,6 +220,10 @@ pub struct Clip {
     pub keyframes: HashMap<String, Vec<Keyframe>>,
     pub audio_detached: bool,
     pub linked_clip_id: Option<String>,
+    #[serde(default)]
+    pub reversed: bool,
+    #[serde(default)]
+    pub freeze_frame: bool,
 }
 
 impl Clip {
@@ -253,6 +257,8 @@ impl Clip {
             keyframes: HashMap::new(),
             audio_detached: false,
             linked_clip_id: None,
+            reversed: false,
+            freeze_frame: false,
         }
     }
 
@@ -288,6 +294,8 @@ impl Clip {
             keyframes: HashMap::new(),
             audio_detached: false,
             linked_clip_id: None,
+            reversed: false,
+            freeze_frame: false,
         }
     }
 
@@ -296,8 +304,17 @@ impl Clip {
     }
 
     pub fn source_time_at(&self, timeline_time_us: TimeUs) -> TimeUs {
+        if self.freeze_frame {
+            return self.source_in_us;
+        }
         let local = (timeline_time_us - self.timeline_start_us).max(0);
-        self.source_in_us + ((local as f64) * self.speed).round() as TimeUs
+        let offset = ((local as f64) * self.speed).round() as TimeUs;
+        if self.reversed {
+            let span = self.source_duration_us();
+            self.source_in_us + (span - offset).max(0)
+        } else {
+            self.source_in_us + offset
+        }
     }
 
     pub fn source_duration_us(&self) -> TimeUs {
@@ -321,6 +338,18 @@ pub struct Transform2D {
     pub anchor_x: f32,
     pub anchor_y: f32,
     pub opacity: f32,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub flip_v: bool,
+    #[serde(default)]
+    pub crop_left: f32,
+    #[serde(default)]
+    pub crop_right: f32,
+    #[serde(default)]
+    pub crop_top: f32,
+    #[serde(default)]
+    pub crop_bottom: f32,
 }
 
 impl Default for Transform2D {
@@ -334,6 +363,12 @@ impl Default for Transform2D {
             anchor_x: 0.0,
             anchor_y: 0.0,
             opacity: 1.0,
+            flip_h: false,
+            flip_v: false,
+            crop_left: 0.0,
+            crop_right: 0.0,
+            crop_top: 0.0,
+            crop_bottom: 0.0,
         }
     }
 }

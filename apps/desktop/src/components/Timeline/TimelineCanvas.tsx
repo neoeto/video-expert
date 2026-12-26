@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Copy,
   Eye,
   EyeOff,
   Film,
@@ -9,7 +10,9 @@ import {
   Music,
   Plus,
   Redo2,
+  Rewind,
   Scissors,
+  Snowflake,
   Trash2,
   Type,
   Undo2,
@@ -20,9 +23,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { api, isTauriRuntime } from "../../api/bridge";
 import { useEditorStore } from "../../store/editorStore";
 import type {
   Clip,
+  ClipMoveItem,
   TimelineMarker,
   TimeUs,
   Track,
@@ -46,8 +51,75 @@ const MARKER_COLORS = [
   "#EF4444",
 ];
 
+// Lightweight bounded filmstrip cache keyed by `${assetId}:${bucketUs}`
+const filmstripImages = new Map<string, HTMLImageElement>();
+const filmstripPending = new Set<string>();
+let activeFilmstripFetches = 0;
+const MAX_CONCURRENT_FILMSTRIP = 3;
+
+// Bounded hover-scrub thumbnail cache keyed by `${assetId}:${bucketUs}` (240x135)
+const hoverThumbUrls = new Map<string, string>();
+const MAX_HOVER_THUMB_CACHE = 160;
+
+interface HoverPreviewState {
+  clipId: string;
+  assetId: string;
+  clipName: string;
+  reversed: boolean;
+  freezeFrame: boolean;
+  timelineUs: TimeUs;
+  sourceUs: TimeUs;
+  bucketUs: TimeUs;
+  localX: number;
+  trackIdx: number;
+  clientX: number;
+  anchorTopY: number;
+  thumbUrl: string | null;
+}
+
+function resolveClipSourceTimeUs(clip: Clip, timelineUs: TimeUs): TimeUs {
+  if (clip.freezeFrame) return clip.sourceInUs;
+  if (clip.kind === "image") return 0;
+  const localUs = Math.max(0, Math.min(clip.durationUs, timelineUs - clip.timelineStartUs));
+  const off = Math.round(localUs * clip.speed);
+  if (clip.reversed) {
+    const span = Math.round(clip.durationUs * clip.speed);
+    return clip.sourceInUs + Math.max(0, span - off);
+  }
+  return clip.sourceInUs + off;
+}
+
+function findNearestCachedHoverThumb(
+  assetId: string,
+  targetBucketUs: TimeUs,
+  fallbackThumb?: string
+): string | null {
+  const exact = hoverThumbUrls.get(`${assetId}:${targetBucketUs}`);
+  if (exact) return exact;
+  let bestUrl: string | null = null;
+  let bestDist = Infinity;
+  const prefix = `${assetId}:`;
+  for (const [k, url] of hoverThumbUrls.entries()) {
+    if (!k.startsWith(prefix)) continue;
+    const b = Number(k.slice(prefix.length));
+    const d = Math.abs(b - targetBucketUs);
+    if (d < bestDist) {
+      bestDist = d;
+      bestUrl = url;
+    }
+  }
+  return bestUrl ?? fallbackThumb ?? null;
+}
+
 interface DragOperation {
-  mode: "scrub" | "move" | "trim-left" | "trim-right" | "keyframe" | "marker";
+  mode:
+    | "scrub"
+    | "move"
+    | "trim-left"
+    | "trim-right"
+    | "keyframe"
+    | "marker"
+    | "marquee";
   clipId?: string;
   markerId?: string;
   origTrackIndex?: number;
@@ -59,12 +131,19 @@ interface DragOperation {
   speed?: number;
   startClientX: number;
   startClientY: number;
+  startLocalX?: number;
+  startLocalY?: number;
+  curLocalX?: number;
+  curLocalY?: number;
   previewStartUs?: TimeUs;
   previewDurationUs?: TimeUs;
   previewSourceInUs?: TimeUs;
   previewTrackIndex?: number;
   previewKfOffsetUs?: TimeUs;
   previewMarkerTimeUs?: TimeUs;
+  /** For multi-clip move: original positions of all selected clips */
+  multiOrig?: Array<{ clipId: string; trackIndex: number; startUs: TimeUs }>;
+  multiDeltaUs?: TimeUs;
   snapLineUs?: TimeUs | null;
 }
 
@@ -88,21 +167,34 @@ export function TimelineCanvas() {
   const canRedo = useEditorStore((s) => s.canRedo);
   const durationUs = useEditorStore((s) => s.durationUs);
   const playheadUs = useEditorStore((s) => s.playheadUs);
+  const playing = useEditorStore((s) => s.playing);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
   const selectedKeyframe = useEditorStore((s) => s.selectedKeyframe);
   const selectedMarkerId = useEditorStore((s) => s.selectedMarkerId);
+  const missingAssetIds = useEditorStore((s) => s.missingAssetIds);
+  const activeDrag = useEditorStore((s) => s.activeDrag);
   const zoomPxPerSec = useEditorStore((s) => s.zoomPxPerSec);
   const snapEnabled = useEditorStore((s) => s.snapEnabled);
   const waveforms = useEditorStore((s) => s.waveforms);
+  const thumbnails = useEditorStore((s) => s.thumbnails);
 
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
   const splitAtPlayhead = useEditorStore((s) => s.splitAtPlayhead);
+  const splitAllAtPlayhead = useEditorStore((s) => s.splitAllAtPlayhead);
+  const freezeFrameAtPlayhead = useEditorStore((s) => s.freezeFrameAtPlayhead);
+  const toggleReverseSelected = useEditorStore((s) => s.toggleReverseSelected);
   const deleteSelected = useEditorStore((s) => s.deleteSelected);
+  const copySelectedClips = useEditorStore((s) => s.copySelectedClips);
   const detachAudio = useEditorStore((s) => s.detachAudio);
   const addMarkerAtPlayhead = useEditorStore((s) => s.addMarkerAtPlayhead);
+  const addAssetToTimeline = useEditorStore((s) => s.addAssetToTimeline);
+  const addTextClipAtPlayhead = useEditorStore((s) => s.addTextClipAtPlayhead);
   const dispatchEdit = useEditorStore((s) => s.dispatchEdit);
   const selectClip = useEditorStore((s) => s.selectClip);
+  const selectClips = useEditorStore((s) => s.selectClips);
+  const toggleClipSelection = useEditorStore((s) => s.toggleClipSelection);
   const selectKeyframe = useEditorStore((s) => s.selectKeyframe);
   const selectMarker = useEditorStore((s) => s.selectMarker);
   const setInspectorTab = useEditorStore((s) => s.setInspectorTab);
@@ -110,6 +202,8 @@ export function TimelineCanvas() {
   const setZoom = useEditorStore((s) => s.setZoom);
   const toggleSnap = useEditorStore((s) => s.toggleSnap);
   const getSelectedClip = useEditorStore((s) => s.getSelectedClip);
+  const updateInternalDrag = useEditorStore((s) => s.updateInternalDrag);
+  const endInternalDrag = useEditorStore((s) => s.endInternalDrag);
   const showToast = useEditorStore((s) => s.showToast);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -118,6 +212,10 @@ export function TimelineCanvas() {
   const [scrollX, setScrollX] = useState(0);
   const [viewportSize, setViewportSize] = useState({ width: 900, height: 260 });
   const [, setDragTick] = useState(0);
+  const [filmstripTick, setFilmstripTick] = useState(0);
+  const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
+  const hoverInFlightRef = useRef(false);
+  const hoverPendingRef = useRef<{ assetId: string; bucketUs: TimeUs } | null>(null);
 
   // Inline track rename state
   const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
@@ -145,6 +243,53 @@ export function TimelineCanvas() {
     [zoomPxPerSec, scrollX]
   );
 
+  // Expose timeline drop coordinate resolver for OS file drag-and-drop in App.tsx
+  useEffect(() => {
+    const win = window as unknown as {
+      __veResolveTimelineDrop?: (
+        clientX: number,
+        clientY: number
+      ) => { startUs: TimeUs; trackId: string | null } | null;
+    };
+    win.__veResolveTimelineDrop = (clientX: number, clientY: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      if (
+        clientX < rect.left ||
+        clientX > rect.right ||
+        clientY < rect.top ||
+        clientY > rect.bottom
+      ) {
+        return null;
+      }
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      const tIdx = Math.floor((localY - RULER_HEIGHT - 4) / (TRACK_HEIGHT + TRACK_GAP));
+      const track = tIdx >= 0 && tIdx < tracks.length ? tracks[tIdx] : null;
+      return {
+        startUs: xToUs(localX),
+        trackId: track && !track.locked ? track.id : null,
+      };
+    };
+    return () => {
+      delete win.__veResolveTimelineDrop;
+    };
+  }, [tracks, xToUs]);
+
+  // Playback auto-scroll: keep playhead inside viewport during active playback
+  useEffect(() => {
+    if (!playing) return;
+    const px = usToX(playheadUs);
+    if (px > viewportSize.width - 48 || px < 0) {
+      const targetScroll = Math.max(
+        0,
+        (playheadUs / US_PER_SEC) * zoomPxPerSec - viewportSize.width * 0.25
+      );
+      setScrollX(targetScroll);
+    }
+  }, [playing, playheadUs, usToX, viewportSize.width, zoomPxPerSec]);
+
   // Measure timeline viewport via ResizeObserver
   useEffect(() => {
     const el = containerRef.current;
@@ -161,8 +306,85 @@ export function TimelineCanvas() {
     return () => ro.disconnect();
   }, []);
 
+  const requestFilmstripTile = useCallback((assetId: string, bucketUs: TimeUs) => {
+    if (!isTauriRuntime()) return;
+    const key = `${assetId}:${bucketUs}`;
+    if (
+      filmstripImages.has(key) ||
+      filmstripPending.has(key) ||
+      activeFilmstripFetches >= MAX_CONCURRENT_FILMSTRIP
+    ) {
+      return;
+    }
+    filmstripPending.add(key);
+    activeFilmstripFetches += 1;
+    void api
+      .getAssetThumbnailUrl(assetId, bucketUs, 128, 72)
+      .then((url) => {
+        const img = new Image();
+        img.onload = () => {
+          filmstripImages.set(key, img);
+          if (filmstripImages.size > 320) {
+            const firstKey = filmstripImages.keys().next().value;
+            if (firstKey) filmstripImages.delete(firstKey);
+          }
+          setFilmstripTick((v) => v + 1);
+        };
+        img.src = url;
+      })
+      .catch(() => {
+        // ignore transient thumbnail decode miss
+      })
+      .finally(() => {
+        filmstripPending.delete(key);
+        activeFilmstripFetches = Math.max(0, activeFilmstripFetches - 1);
+      });
+  }, []);
+
+  const requestHoverThumbnail = useCallback((assetId: string, bucketUs: TimeUs) => {
+    if (!isTauriRuntime()) return;
+    const key = `${assetId}:${bucketUs}`;
+    if (hoverThumbUrls.has(key)) return;
+    if (hoverInFlightRef.current) {
+      hoverPendingRef.current = { assetId, bucketUs };
+      return;
+    }
+    hoverInFlightRef.current = true;
+    void api
+      .getAssetThumbnailUrl(assetId, bucketUs, 240, 135)
+      .then((url) => {
+        hoverThumbUrls.set(key, url);
+        if (hoverThumbUrls.size > MAX_HOVER_THUMB_CACHE) {
+          const oldest = hoverThumbUrls.keys().next().value;
+          if (oldest) {
+            const oldUrl = hoverThumbUrls.get(oldest);
+            hoverThumbUrls.delete(oldest);
+            if (oldUrl) URL.revokeObjectURL(oldUrl);
+          }
+        }
+        setHoverPreview((prev) => {
+          if (!prev || prev.assetId !== assetId) return prev;
+          if (prev.bucketUs === bucketUs || !prev.thumbUrl) {
+            return { ...prev, thumbUrl: url };
+          }
+          return prev;
+        });
+      })
+      .catch(() => {
+        // ignore transient decode miss while scrubbing rapidly
+      })
+      .finally(() => {
+        hoverInFlightRef.current = false;
+        const next = hoverPendingRef.current;
+        hoverPendingRef.current = null;
+        if (next) {
+          requestHoverThumbnail(next.assetId, next.bucketUs);
+        }
+      });
+  }, []);
+
   const getSnapPoints = useCallback(
-    (excludeClipId?: string, excludeMarkerId?: string): TimeUs[] => {
+    (excludeClipIds?: Set<string>, excludeMarkerId?: string): TimeUs[] => {
       const pts: TimeUs[] = [0, playheadUs];
       for (const m of markers) {
         if (m.id === excludeMarkerId) continue;
@@ -170,7 +392,7 @@ export function TimelineCanvas() {
       }
       for (const track of tracks) {
         for (const c of track.clips) {
-          if (c.id === excludeClipId) continue;
+          if (excludeClipIds?.has(c.id)) continue;
           pts.push(c.timelineStartUs);
           pts.push(c.timelineStartUs + c.durationUs);
         }
@@ -183,7 +405,7 @@ export function TimelineCanvas() {
   const applySnap = useCallback(
     (
       rawUs: TimeUs,
-      excludeClipId?: string,
+      excludeClipIds?: Set<string>,
       excludeMarkerId?: string
     ): { snapped: TimeUs; guide: TimeUs | null } => {
       if (!snapEnabled) return { snapped: Math.max(0, rawUs), guide: null };
@@ -191,7 +413,7 @@ export function TimelineCanvas() {
       let best = Math.max(0, rawUs);
       let bestDist = thresholdUs + 1;
       let guide: TimeUs | null = null;
-      for (const pt of getSnapPoints(excludeClipId, excludeMarkerId)) {
+      for (const pt of getSnapPoints(excludeClipIds, excludeMarkerId)) {
         const d = Math.abs(rawUs - pt);
         if (d < bestDist) {
           bestDist = d;
@@ -203,6 +425,135 @@ export function TimelineCanvas() {
     },
     [snapEnabled, zoomPxPerSec, getSnapPoints]
   );
+
+  // Resolve internal MediaBin drag hover over canvas
+  const computeInternalDropPreview = useCallback(() => {
+    if (!activeDrag || !canvasRef.current) return null;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const lx = activeDrag.clientX - rect.left;
+    const ly = activeDrag.clientY - rect.top;
+    if (lx < 0 || lx > rect.width || ly < 0 || ly > rect.height) return null;
+
+    const tIdx = Math.floor((ly - RULER_HEIGHT - 4) / (TRACK_HEIGHT + TRACK_GAP));
+    const hoveredTrack = tIdx >= 0 && tIdx < tracks.length ? tracks[tIdx] : null;
+    const { payload } = activeDrag;
+
+    if (payload.kind === "asset" || payload.kind === "text") {
+      const reqKind: TrackKind =
+        payload.kind === "text"
+          ? "text"
+          : payload.mediaKind === "audio"
+            ? "audio"
+            : "video";
+      const targetTrack =
+        hoveredTrack && hoveredTrack.kind === reqKind && !hoveredTrack.locked
+          ? hoveredTrack
+          : tracks.find((t) => t.kind === reqKind && !t.locked) ?? null;
+      const targetTrackIdx = targetTrack
+        ? tracks.findIndex((t) => t.id === targetTrack.id)
+        : Math.max(0, Math.min(tracks.length - 1, tIdx));
+      const { snapped, guide } = applySnap(xToUs(lx));
+      return {
+        mode: "place" as const,
+        trackId: targetTrack?.id ?? null,
+        trackIdx: targetTrackIdx,
+        startUs: snapped,
+        durationUs: payload.kind === "text" ? 4_000_000 : payload.durationUs,
+        guide,
+      };
+    }
+
+    // Transition / Filter / LUT -> target hovered visual clip
+    if (hoveredTrack && !hoveredTrack.locked) {
+      for (const clip of hoveredTrack.clips) {
+        if (clip.kind !== "video" && clip.kind !== "image") continue;
+        const cx = usToX(clip.timelineStartUs);
+        const cw = Math.max(8, (clip.durationUs / US_PER_SEC) * zoomPxPerSec);
+        if (lx >= cx && lx <= cx + cw) {
+          return {
+            mode: "apply" as const,
+            clip,
+            trackIdx: tIdx,
+          };
+        }
+      }
+    }
+    return null;
+  }, [activeDrag, tracks, applySnap, xToUs, usToX, zoomPxPerSec]);
+
+  // Global listeners to track and drop MediaBin internal drags onto TimelineCanvas
+  useEffect(() => {
+    if (!activeDrag) return;
+    const onMove = (e: PointerEvent) => {
+      updateInternalDrag(e.clientX, e.clientY);
+    };
+    const onUp = () => {
+      const preview = computeInternalDropPreview();
+      const drag = useEditorStore.getState().activeDrag;
+      endInternalDrag();
+      if (!preview || !drag) return;
+
+      const { payload } = drag;
+      if (preview.mode === "place") {
+        if (payload.kind === "asset") {
+          void addAssetToTimeline(payload.assetId, preview.startUs, preview.trackId);
+        } else if (payload.kind === "text") {
+          void addTextClipAtPlayhead(payload.preset, preview.startUs, preview.trackId);
+        }
+      } else if (preview.mode === "apply") {
+        const clip = preview.clip;
+        if (payload.kind === "transition") {
+          void dispatchEdit({
+            type: "updateClipTransition",
+            clipId: clip.id,
+            transitionIn: { kind: payload.transitionKind, durationUs: 600_000 },
+          });
+          selectClip(clip.id);
+          setInspectorTab("video");
+          showToast(`已为「${clip.name}」添加转场：${payload.label}`, "success");
+        } else if (payload.kind === "filter") {
+          void dispatchEdit({
+            type: "updateClipColor",
+            clipId: clip.id,
+            color: payload.color,
+          });
+          selectClip(clip.id);
+          setInspectorTab("color");
+          showToast(`已应用调色：${payload.label}`, "success");
+        } else if (payload.kind === "lut") {
+          void dispatchEdit({
+            type: "updateClipColor",
+            clipId: clip.id,
+            color: {
+              ...clip.color,
+              lutPath: payload.lutSpec,
+              lutIntensity: clip.color.lutIntensity > 0 ? clip.color.lutIntensity : 1,
+            },
+          });
+          selectClip(clip.id);
+          setInspectorTab("color");
+          showToast(`已应用 3D LUT：${payload.label}`, "success");
+        }
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [
+    activeDrag,
+    updateInternalDrag,
+    endInternalDrag,
+    computeInternalDropPreview,
+    addAssetToTimeline,
+    addTextClipAtPlayhead,
+    dispatchEdit,
+    selectClip,
+    setInspectorTab,
+    showToast,
+  ]);
 
   // High-DPI Canvas 2D Render Pass
   const drawTimeline = useCallback(() => {
@@ -259,7 +610,6 @@ export function TimelineCanvas() {
       ctx.lineTo(x, RULER_HEIGHT);
       ctx.stroke();
 
-      // Subtle vertical grid line across tracks
       ctx.strokeStyle = "rgba(255,255,255,0.03)";
       ctx.beginPath();
       ctx.moveTo(x, RULER_HEIGHT);
@@ -271,6 +621,9 @@ export function TimelineCanvas() {
     }
 
     const drag = dragRef.current;
+    const selectedSet = new Set(selectedClipIds);
+    const missingSet = new Set(missingAssetIds);
+    const dropPreview = computeInternalDropPreview();
 
     // Draw Track Lanes & Clips
     tracks.forEach((track, tIdx) => {
@@ -284,22 +637,31 @@ export function TimelineCanvas() {
       }
 
       for (const clip of track.clips) {
-        const isDragged =
+        let startUs = clip.timelineStartUs;
+        let durUs = clip.durationUs;
+        let targetTrackIdx = tIdx;
+
+        if (drag && drag.mode === "move") {
+          if (drag.multiOrig && drag.multiOrig.length > 1) {
+            const entry = drag.multiOrig.find((m) => m.clipId === clip.id);
+            if (entry) {
+              startUs = Math.max(0, entry.startUs + (drag.multiDeltaUs ?? 0));
+              if (clip.id === drag.clipId && drag.previewTrackIndex !== undefined) {
+                targetTrackIdx = drag.previewTrackIndex;
+              }
+            }
+          } else if (drag.clipId === clip.id) {
+            if (drag.previewStartUs !== undefined) startUs = drag.previewStartUs;
+            if (drag.previewTrackIndex !== undefined) targetTrackIdx = drag.previewTrackIndex;
+          }
+        } else if (
           drag &&
-          (drag.mode === "move" || drag.mode === "trim-left" || drag.mode === "trim-right") &&
-          drag.clipId === clip.id;
-        const startUs =
-          isDragged && drag.previewStartUs !== undefined
-            ? drag.previewStartUs
-            : clip.timelineStartUs;
-        const durUs =
-          isDragged && drag.previewDurationUs !== undefined
-            ? drag.previewDurationUs
-            : clip.durationUs;
-        const targetTrackIdx =
-          isDragged && drag.previewTrackIndex !== undefined
-            ? drag.previewTrackIndex
-            : tIdx;
+          (drag.mode === "trim-left" || drag.mode === "trim-right") &&
+          drag.clipId === clip.id
+        ) {
+          if (drag.previewStartUs !== undefined) startUs = drag.previewStartUs;
+          if (drag.previewDurationUs !== undefined) durUs = drag.previewDurationUs;
+        }
 
         const cy = RULER_HEIGHT + 4 + targetTrackIdx * (TRACK_HEIGHT + TRACK_GAP) + 3;
         const ch = TRACK_HEIGHT - 6;
@@ -308,20 +670,32 @@ export function TimelineCanvas() {
 
         if (cx + cw < 0 || cx > w) continue;
 
-        const isSelected = clip.id === selectedClipId;
-        const fill =
-          clip.kind === "audio"
-            ? "#123D2B"
-            : clip.kind === "text"
-              ? "#422E0D"
-              : "#17314A";
-        const border = isSelected
-          ? "#00D1FF"
-          : clip.kind === "audio"
-            ? "#22C55E"
-            : clip.kind === "text"
-              ? "#F59E0B"
-              : "#38BDF8";
+        const isSelected = selectedSet.has(clip.id);
+        const isPrimary = clip.id === selectedClipId;
+        const isMissing = clip.assetId ? missingSet.has(clip.assetId) : false;
+        const isDropTarget =
+          dropPreview?.mode === "apply" && dropPreview.clip.id === clip.id;
+
+        const fill = isMissing
+          ? "#3B1B1E"
+          : clip.freezeFrame
+            ? "#1A2E4C"
+            : clip.kind === "audio"
+              ? "#123D2B"
+              : clip.kind === "text"
+                ? "#422E0D"
+                : "#17314A";
+        const border = isDropTarget
+          ? "#FACC15"
+          : isSelected
+            ? "#00D1FF"
+            : isMissing
+              ? "#F43F5E"
+              : clip.kind === "audio"
+                ? "#22C55E"
+                : clip.kind === "text"
+                  ? "#F59E0B"
+                  : "#38BDF8";
 
         ctx.save();
         ctx.beginPath();
@@ -330,11 +704,52 @@ export function TimelineCanvas() {
         ctx.fill();
         ctx.clip();
 
+        // Filmstrip thumbnails for video & image clips
+        if (
+          (clip.kind === "video" || clip.kind === "image") &&
+          clip.assetId &&
+          !isMissing &&
+          cw >= 24
+        ) {
+          const tileW = Math.max(44, Math.round((ch - 14) * (16 / 9)));
+          const visStart = Math.max(cx, 0);
+          const visEnd = Math.min(cx + cw, w);
+          const firstTileIdx = Math.max(0, Math.floor((visStart - cx) / tileW));
+          const lastTileIdx = Math.ceil((visEnd - cx) / tileW);
+          ctx.save();
+          ctx.globalAlpha = 0.5;
+          for (let ti = firstTileIdx; ti < lastTileIdx; ti++) {
+            const tx = cx + ti * tileW;
+            const localSec = (ti * tileW) / zoomPxPerSec;
+            let srcUs = clip.sourceInUs;
+            if (!clip.freezeFrame && clip.kind === "video") {
+              const span = Math.round(clip.durationUs * clip.speed);
+              const off = Math.round(localSec * US_PER_SEC * clip.speed);
+              srcUs = clip.reversed
+                ? clip.sourceInUs + Math.max(0, span - off)
+                : clip.sourceInUs + off;
+            }
+            const bucketUs =
+              clip.kind === "image"
+                ? 0
+                : Math.max(0, Math.floor(srcUs / 500_000) * 500_000);
+            const key = `${clip.assetId}:${bucketUs}`;
+            const img = filmstripImages.get(key);
+            if (img) {
+              ctx.drawImage(img, tx, cy + 16, tileW, ch - 16);
+            } else {
+              requestFilmstripTile(clip.assetId, bucketUs);
+            }
+          }
+          ctx.restore();
+        }
+
         // Draw audio waveform peaks inside Audio clips (or Video clips with attached audio)
         const wf = clip.assetId ? waveforms[clip.assetId] : undefined;
         const showWaveform =
           wf &&
           wf.peaks.length > 0 &&
+          !clip.freezeFrame &&
           (clip.kind === "audio" || (clip.kind === "video" && !clip.audioDetached));
 
         if (showWaveform && wf) {
@@ -345,14 +760,18 @@ export function TimelineCanvas() {
           ctx.fillStyle =
             clip.kind === "audio"
               ? "rgba(52, 211, 153, 0.72)"
-              : "rgba(56, 189, 248, 0.35)";
+              : "rgba(56, 189, 248, 0.45)";
 
           const stepPx = 2;
           const startDrawX = Math.max(0, Math.floor(cx));
           const endDrawX = Math.min(w, Math.ceil(cx + cw));
+          const clipSourceSpanSec = (clip.durationUs / US_PER_SEC) * clip.speed;
           for (let px = startDrawX; px < endDrawX; px += stepPx) {
             const localTimelineSec = (px - cx) / zoomPxPerSec;
-            const srcSec = clip.sourceInUs / US_PER_SEC + localTimelineSec * clip.speed;
+            const offsetSec = localTimelineSec * clip.speed;
+            const srcSec = clip.reversed
+              ? clip.sourceInUs / US_PER_SEC + Math.max(0, clipSourceSpanSec - offsetSec)
+              : clip.sourceInUs / US_PER_SEC + offsetSec;
             const bucketIdx = Math.floor(srcSec * wf.bucketsPerSec);
             if (bucketIdx < 0 || bucketIdx * 2 + 1 >= wf.peaks.length) continue;
             const minV = wf.peaks[bucketIdx * 2];
@@ -365,8 +784,10 @@ export function TimelineCanvas() {
         }
 
         // Top accent bar inside clip
+        ctx.fillStyle = "rgba(10, 12, 18, 0.55)";
+        ctx.fillRect(cx, cy, cw, 16);
         ctx.fillStyle = border;
-        ctx.globalAlpha = 0.25;
+        ctx.globalAlpha = 0.3;
         ctx.fillRect(cx, cy, cw, 16);
         ctx.globalAlpha = 1;
 
@@ -375,9 +796,16 @@ export function TimelineCanvas() {
         ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
         ctx.textBaseline = "middle";
         const badge = clip.speed !== 1 ? ` ${clip.speed.toFixed(1)}x` : "";
-        const detachedMark = clip.audioDetached ? " [静音/已分离]" : "";
+        const detachedMark = clip.audioDetached && !clip.freezeFrame ? " [静音]" : "";
         const linkMark = clip.linkedClipId ? " [关联]" : "";
-        ctx.fillText(`${clip.name}${badge}${detachedMark}${linkMark}`, cx + 8, cy + 9);
+        const revMark = clip.reversed ? " [倒放]" : "";
+        const freezeMark = clip.freezeFrame ? " [定格]" : "";
+        const missingMark = isMissing ? " [缺失]" : "";
+        ctx.fillText(
+          `${clip.name}${badge}${revMark}${freezeMark}${detachedMark}${linkMark}${missingMark}`,
+          cx + 8,
+          cy + 9
+        );
 
         // Transition indicator on left edge
         if (clip.transitionIn) {
@@ -433,18 +861,76 @@ export function TimelineCanvas() {
 
         // Outer border & trim handles
         ctx.strokeStyle = border;
-        ctx.lineWidth = isSelected ? 2 : 1;
+        ctx.lineWidth = isDropTarget ? 2.5 : isSelected ? 2 : 1;
         ctx.beginPath();
         ctx.roundRect(cx, cy, cw, ch, 6);
         ctx.stroke();
 
-        if (isSelected) {
+        if (isPrimary) {
           ctx.fillStyle = "#00D1FF";
           ctx.fillRect(cx + 2, cy + ch * 0.28, 3, ch * 0.44);
           ctx.fillRect(cx + cw - 5, cy + ch * 0.28, 3, ch * 0.44);
         }
       }
     });
+
+    // Draw internal drag-and-drop ghost clip preview
+    if (dropPreview?.mode === "place" && activeDrag) {
+      const gy = RULER_HEIGHT + 4 + dropPreview.trackIdx * (TRACK_HEIGHT + TRACK_GAP) + 3;
+      const gh = TRACK_HEIGHT - 6;
+      const gx = usToX(dropPreview.startUs);
+      const gw = Math.max(24, (dropPreview.durationUs / US_PER_SEC) * zoomPxPerSec);
+
+      ctx.save();
+      ctx.fillStyle = "rgba(0, 209, 255, 0.22)";
+      ctx.strokeStyle = "#00D1FF";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.roundRect(gx, gy, gw, gh, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#E0F7FF";
+      ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`+ ${activeDrag.payload.label}`, gx + 8, gy + gh / 2);
+      ctx.restore();
+
+      if (dropPreview.guide !== null) {
+        const sx = Math.round(usToX(dropPreview.guide)) + 0.5;
+        ctx.strokeStyle = "#00D1FF";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sx, RULER_HEIGHT);
+        ctx.lineTo(sx, h);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // Draw Marquee selection rectangle
+    if (
+      drag &&
+      drag.mode === "marquee" &&
+      drag.startLocalX !== undefined &&
+      drag.startLocalY !== undefined &&
+      drag.curLocalX !== undefined &&
+      drag.curLocalY !== undefined
+    ) {
+      const rx = Math.min(drag.startLocalX, drag.curLocalX);
+      const ry = Math.min(drag.startLocalY, drag.curLocalY);
+      const rw = Math.abs(drag.curLocalX - drag.startLocalX);
+      const rh = Math.abs(drag.curLocalY - drag.startLocalY);
+      ctx.save();
+      ctx.fillStyle = "rgba(0, 209, 255, 0.14)";
+      ctx.strokeStyle = "#00D1FF";
+      ctx.lineWidth = 1;
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeRect(rx + 0.5, ry + 0.5, rw, rh);
+      ctx.restore();
+    }
 
     // Draw Timeline Markers on ruler & subtle vertical guide lines across tracks
     for (const marker of markers) {
@@ -459,7 +945,6 @@ export function TimelineCanvas() {
 
       const isSelected = marker.id === selectedMarkerId;
 
-      // Vertical translucent marker line across tracks
       ctx.save();
       ctx.strokeStyle = marker.color;
       ctx.globalAlpha = isSelected ? 0.65 : 0.28;
@@ -472,7 +957,6 @@ export function TimelineCanvas() {
       ctx.setLineDash([]);
       ctx.restore();
 
-      // Marker flag pill on ruler bottom half
       ctx.save();
       ctx.font = "600 9px -apple-system, BlinkMacSystemFont, sans-serif";
       const text = marker.label.slice(0, 12);
@@ -517,6 +1001,27 @@ export function TimelineCanvas() {
       ctx.setLineDash([]);
     }
 
+    // Hover skimmer vertical guide line inside hovered video track
+    if (hoverPreview && !drag && !activeDrag) {
+      const hy = RULER_HEIGHT + 4 + hoverPreview.trackIdx * (TRACK_HEIGHT + TRACK_GAP);
+      const hx = Math.round(hoverPreview.localX) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, hy);
+      ctx.lineTo(hx, hy + TRACK_HEIGHT);
+      ctx.stroke();
+      ctx.fillStyle = "#00D1FF";
+      ctx.beginPath();
+      ctx.moveTo(hx - 4, hy);
+      ctx.lineTo(hx + 4, hy);
+      ctx.lineTo(hx, hy + 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
     // Playhead needle & scrubber head
     const px = Math.round(usToX(playheadUs)) + 0.5;
     if (px >= -10 && px <= w + 10) {
@@ -546,10 +1051,17 @@ export function TimelineCanvas() {
     usToX,
     fps,
     selectedClipId,
+    selectedClipIds,
     selectedKeyframe,
     selectedMarkerId,
+    missingAssetIds,
+    activeDrag,
+    computeInternalDropPreview,
     waveforms,
     playheadUs,
+    filmstripTick,
+    requestFilmstripTile,
+    hoverPreview,
   ]);
 
   useEffect(() => {
@@ -645,7 +1157,7 @@ export function TimelineCanvas() {
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button === 2) return; // Handled by onContextMenu
+    if (e.button === 2) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -653,9 +1165,10 @@ export function TimelineCanvas() {
     const y = e.clientY - rect.top;
 
     setEditingMarker(null);
+    setHoverPreview(null);
     canvas.setPointerCapture(e.pointerId);
 
-    // 1. Check ruler markers first
+    // 1. Ruler markers
     const hitMarker = hitTestMarker(x, y);
     if (hitMarker) {
       selectMarker(hitMarker.id);
@@ -683,7 +1196,7 @@ export function TimelineCanvas() {
       return;
     }
 
-    // 2. Check keyframe diamonds
+    // 2. Keyframe diamonds
     const hitKf = hitTestKeyframe(x, y);
     if (hitKf) {
       const track = tracks[hitKf.trackIdx];
@@ -705,26 +1218,53 @@ export function TimelineCanvas() {
       return;
     }
 
-    // 3. Check clips
+    // 3. Clips
     const hit = hitTestClip(x, y);
     if (!hit) {
       selectClip(null, null);
       setPlayhead(xToUs(x));
       dragRef.current = {
-        mode: "scrub",
+        mode: "marquee",
         startClientX: e.clientX,
         startClientY: e.clientY,
+        startLocalX: x,
+        startLocalY: y,
+        curLocalX: x,
+        curLocalY: y,
       };
       return;
     }
 
     const track = tracks[hit.trackIdx];
-    selectClip(hit.clip.id, track.id);
+    let nextSelectedIds = selectedClipIds;
+    if (e.shiftKey) {
+      toggleClipSelection(hit.clip.id, track.id);
+      return;
+    } else if (!selectedClipIds.includes(hit.clip.id)) {
+      selectClip(hit.clip.id, track.id);
+      nextSelectedIds = [hit.clip.id];
+    }
+
     if (hit.edge === "transition") {
       setInspectorTab("video");
       showToast("可在右侧检视器调整转场类型、时长或移除", "info");
     }
     if (track.locked) return;
+
+    const multiOrig =
+      hit.edge === "body" && nextSelectedIds.length > 1
+        ? tracks.flatMap((t, ti) =>
+            t.locked
+              ? []
+              : t.clips
+                  .filter((c) => nextSelectedIds.includes(c.id))
+                  .map((c) => ({
+                    clipId: c.id,
+                    trackIndex: ti,
+                    startUs: c.timelineStartUs,
+                  }))
+          )
+        : undefined;
 
     dragRef.current = {
       mode:
@@ -745,6 +1285,8 @@ export function TimelineCanvas() {
       previewDurationUs: hit.clip.durationUs,
       previewSourceInUs: hit.clip.sourceInUs,
       previewTrackIndex: hit.trackIdx,
+      multiOrig,
+      multiDeltaUs: 0,
       snapLineUs: null,
     };
   };
@@ -779,13 +1321,97 @@ export function TimelineCanvas() {
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const drag = dragRef.current;
     const canvas = canvasRef.current;
-    if (!drag || !canvas) return;
+    if (!canvas) return;
 
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    // Hover skim thumbnail preview when moving over a video track clip (without active drag)
+    if (!drag) {
+      if (activeDrag || editingMarker) {
+        if (hoverPreview) setHoverPreview(null);
+        return;
+      }
+      const hit = hitTestClip(x, y);
+      const track = hit ? tracks[hit.trackIdx] : null;
+      const missingSet = new Set(missingAssetIds);
+      if (
+        hit &&
+        track &&
+        track.kind === "video" &&
+        (hit.clip.kind === "video" || hit.clip.kind === "image") &&
+        hit.clip.assetId &&
+        !missingSet.has(hit.clip.assetId)
+      ) {
+        const timelineUs = Math.max(
+          hit.clip.timelineStartUs,
+          Math.min(hit.clip.timelineStartUs + hit.clip.durationUs, xToUs(x))
+        );
+        const sourceUs = resolveClipSourceTimeUs(hit.clip, timelineUs);
+        const bucketUs =
+          hit.clip.kind === "image"
+            ? 0
+            : Math.max(0, Math.floor(sourceUs / 250_000) * 250_000);
+        const thumbUrl = findNearestCachedHoverThumb(
+          hit.clip.assetId,
+          bucketUs,
+          thumbnails[hit.clip.assetId]
+        );
+        requestHoverThumbnail(hit.clip.assetId, bucketUs);
+        const trackTopInCanvas =
+          RULER_HEIGHT + 4 + hit.trackIdx * (TRACK_HEIGHT + TRACK_GAP);
+        setHoverPreview({
+          clipId: hit.clip.id,
+          assetId: hit.clip.assetId,
+          clipName: hit.clip.name,
+          reversed: hit.clip.reversed,
+          freezeFrame: hit.clip.freezeFrame,
+          timelineUs,
+          sourceUs,
+          bucketUs,
+          localX: x,
+          trackIdx: hit.trackIdx,
+          clientX: e.clientX,
+          anchorTopY: rect.top + trackTopInCanvas,
+          thumbUrl,
+        });
+      } else if (hoverPreview) {
+        setHoverPreview(null);
+      }
+      return;
+    }
 
     if (drag.mode === "scrub") {
       setPlayhead(xToUs(x));
+      return;
+    }
+
+    if (drag.mode === "marquee") {
+      drag.curLocalX = x;
+      drag.curLocalY = y;
+      const rx1 = Math.min(drag.startLocalX ?? x, x);
+      const rx2 = Math.max(drag.startLocalX ?? x, x);
+      const ry1 = Math.min(drag.startLocalY ?? y, y);
+      const ry2 = Math.max(drag.startLocalY ?? y, y);
+      if (Math.hypot(rx2 - rx1, ry2 - ry1) >= 5) {
+        const hitIds: string[] = [];
+        tracks.forEach((track, tIdx) => {
+          const cy1 = RULER_HEIGHT + 4 + tIdx * (TRACK_HEIGHT + TRACK_GAP) + 3;
+          const cy2 = cy1 + TRACK_HEIGHT - 6;
+          if (cy2 < ry1 || cy1 > ry2) return;
+          for (const clip of track.clips) {
+            const cx1 = usToX(clip.timelineStartUs);
+            const cx2 = cx1 + Math.max(8, (clip.durationUs / US_PER_SEC) * zoomPxPerSec);
+            if (cx2 >= rx1 && cx1 <= rx2) {
+              hitIds.push(clip.id);
+            }
+          }
+        });
+        selectClips(hitIds);
+      }
+      setDragTick((v) => v + 1);
+      drawTimeline();
       return;
     }
 
@@ -813,7 +1439,8 @@ export function TimelineCanvas() {
         Math.min(drag.origDurationUs, drag.origKfOffsetUs + deltaUs)
       );
       const rawAbs = drag.origStartUs + rawOffset;
-      const { snapped, guide } = applySnap(rawAbs, drag.clipId);
+      const exclude = drag.clipId ? new Set([drag.clipId]) : undefined;
+      const { snapped, guide } = applySnap(rawAbs, exclude);
       const snappedOffset = Math.max(
         0,
         Math.min(drag.origDurationUs, snapped - drag.origStartUs)
@@ -830,8 +1457,21 @@ export function TimelineCanvas() {
       drag.origStartUs !== undefined &&
       drag.origTrackIndex !== undefined
     ) {
-      const rawStart = Math.max(0, drag.origStartUs + deltaUs);
-      const { snapped, guide } = applySnap(rawStart, drag.clipId);
+      const exclude = new Set(
+        drag.multiOrig && drag.multiOrig.length > 1
+          ? drag.multiOrig.map((m) => m.clipId)
+          : drag.clipId
+            ? [drag.clipId]
+            : []
+      );
+      const minGroupStart = drag.multiOrig
+        ? Math.min(...drag.multiOrig.map((m) => m.startUs))
+        : drag.origStartUs;
+      const clampedDelta = Math.max(-minGroupStart, deltaUs);
+      const rawStart = Math.max(0, drag.origStartUs + clampedDelta);
+      const { snapped, guide } = applySnap(rawStart, exclude);
+      const snappedDelta = Math.max(-minGroupStart, snapped - drag.origStartUs);
+
       const dyTracks = Math.round(
         (e.clientY - drag.startClientY) / (TRACK_HEIGHT + TRACK_GAP)
       );
@@ -845,7 +1485,8 @@ export function TimelineCanvas() {
           ? candidateTrack
           : drag.origTrackIndex;
 
-      drag.previewStartUs = snapped;
+      drag.previewStartUs = Math.max(0, drag.origStartUs + snappedDelta);
+      drag.multiDeltaUs = snappedDelta;
       drag.previewTrackIndex = targetTrackIdx;
       drag.snapLineUs = guide;
       setDragTick((v) => v + 1);
@@ -859,7 +1500,8 @@ export function TimelineCanvas() {
         drag.origStartUs + 100_000,
         drag.origStartUs + drag.origDurationUs + deltaUs
       );
-      const { snapped, guide } = applySnap(rawEnd, drag.clipId);
+      const exclude = drag.clipId ? new Set([drag.clipId]) : undefined;
+      const { snapped, guide } = applySnap(rawEnd, exclude);
       drag.previewDurationUs = Math.max(100_000, snapped - drag.origStartUs);
       drag.snapLineUs = guide;
       setDragTick((v) => v + 1);
@@ -877,7 +1519,8 @@ export function TimelineCanvas() {
         drag.origStartUs - Math.round(drag.origSourceInUs / (drag.speed ?? 1))
       );
       const rawStart = Math.max(minStart, Math.min(maxStart, drag.origStartUs + deltaUs));
-      const { snapped, guide } = applySnap(rawStart, drag.clipId);
+      const exclude = drag.clipId ? new Set([drag.clipId]) : undefined;
+      const { snapped, guide } = applySnap(rawStart, exclude);
       const clampedStart = Math.max(minStart, Math.min(maxStart, snapped));
       const shift = clampedStart - drag.origStartUs;
       drag.previewStartUs = clampedStart;
@@ -895,7 +1538,7 @@ export function TimelineCanvas() {
   const onPointerUp = () => {
     const drag = dragRef.current;
     dragRef.current = null;
-    if (!drag || drag.mode === "scrub") {
+    if (!drag || drag.mode === "scrub" || drag.mode === "marquee") {
       drawTimeline();
       return;
     }
@@ -942,23 +1585,42 @@ export function TimelineCanvas() {
       return;
     }
 
-    if (
-      drag.mode === "move" &&
-      drag.previewStartUs !== undefined &&
-      drag.previewTrackIndex !== undefined
-    ) {
-      const targetTrack = tracks[drag.previewTrackIndex];
-      if (
-        targetTrack &&
-        (drag.previewStartUs !== drag.origStartUs ||
-          drag.previewTrackIndex !== drag.origTrackIndex)
+    if (drag.mode === "move") {
+      if (drag.multiOrig && drag.multiOrig.length > 1) {
+        const delta = drag.multiDeltaUs ?? 0;
+        if (delta !== 0) {
+          const moves: ClipMoveItem[] = drag.multiOrig
+            .map((m) => {
+              const t = tracks[m.trackIndex];
+              if (!t) return null;
+              return {
+                clipId: m.clipId,
+                targetTrackId: t.id,
+                newStartUs: Math.max(0, m.startUs + delta),
+              };
+            })
+            .filter((x): x is ClipMoveItem => x !== null);
+          if (moves.length > 0) {
+            void dispatchEdit({ type: "moveClips", moves });
+          }
+        }
+      } else if (
+        drag.previewStartUs !== undefined &&
+        drag.previewTrackIndex !== undefined
       ) {
-        void dispatchEdit({
-          type: "moveClip",
-          clipId: drag.clipId,
-          targetTrackId: targetTrack.id,
-          newStartUs: drag.previewStartUs,
-        });
+        const targetTrack = tracks[drag.previewTrackIndex];
+        if (
+          targetTrack &&
+          (drag.previewStartUs !== drag.origStartUs ||
+            drag.previewTrackIndex !== drag.origTrackIndex)
+        ) {
+          void dispatchEdit({
+            type: "moveClip",
+            clipId: drag.clipId,
+            targetTrackId: targetTrack.id,
+            newStartUs: drag.previewStartUs,
+          });
+        }
       }
     } else if (
       (drag.mode === "trim-left" || drag.mode === "trim-right") &&
@@ -983,6 +1645,7 @@ export function TimelineCanvas() {
   };
 
   const onWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    setHoverPreview(null);
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
@@ -998,6 +1661,7 @@ export function TimelineCanvas() {
     selectedClip &&
       selectedClip.kind === "video" &&
       !selectedClip.audioDetached &&
+      !selectedClip.freezeFrame &&
       selectedClip.assetId &&
       project?.assets[selectedClip.assetId]?.hasAudio
   );
@@ -1054,8 +1718,8 @@ export function TimelineCanvas() {
   return (
     <section className="h-[300px] shrink-0 bg-studio-panel border-t border-studio-border flex flex-col select-none">
       {/* Timeline Action Toolbar */}
-      <div className="h-10 px-3 border-b border-studio-border flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-1">
+      <div className="h-10 px-3 border-b border-studio-border flex items-center justify-between shrink-0 gap-2 overflow-x-auto">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             disabled={!canUndo}
             onClick={() => void undo()}
@@ -1073,75 +1737,125 @@ export function TimelineCanvas() {
             <Redo2 className="w-4 h-4" />
           </button>
 
-          <div className="h-4 w-px bg-studio-border mx-1.5" />
+          <div className="h-4 w-px bg-studio-border mx-1" />
 
           <button
             onClick={() => void splitAtPlayhead()}
-            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs text-studio-text bg-studio-elevated hover:bg-studio-hover border border-studio-border transition"
-            title="在播放头处分割片段 (B)"
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs text-studio-text bg-studio-elevated hover:bg-studio-hover border border-studio-border transition"
+            title="在播放头处分割片段 (B)；按 ⇧B 全轨分割"
           >
             <Scissors className="w-3.5 h-3.5 text-[#00D1FF]" />
             分割
           </button>
 
           <button
-            disabled={!selectedClipId && !selectedKeyframe && !selectedMarkerId}
+            onClick={() => void splitAllAtPlayhead()}
+            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] text-studio-muted hover:text-[#00D1FF] hover:bg-studio-elevated transition"
+            title="全轨分割播放头处所有片段 (⇧B)"
+          >
+            全轨
+          </button>
+
+          <button
+            disabled={selectedClipIds.length === 0}
+            onClick={copySelectedClips}
+            className="p-1.5 rounded text-studio-muted hover:text-studio-text hover:bg-studio-elevated disabled:opacity-30 transition"
+            title="复制选中片段 (⌘C / ⌘V 粘贴 / ⌘D 复刻)"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            disabled={
+              selectedClipIds.length === 0 && !selectedKeyframe && !selectedMarkerId
+            }
             onClick={() => void deleteSelected(false)}
             className="flex items-center gap-1 px-2 py-1 rounded text-xs text-studio-muted hover:text-rose-400 hover:bg-studio-elevated disabled:opacity-30 transition"
-            title="删除选中的片段 / 关键帧 / 标记点 (Delete)"
+            title="删除选中项 (Delete；Shift+Delete 波纹删除)"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            删除
           </button>
 
           <button
             onClick={() => void addMarkerAtPlayhead()}
             className="flex items-center gap-1 px-2 py-1 rounded text-xs text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition"
-            title="在播放头位置添加时间轴标记点 (M)"
+            title="在播放头位置添加标记点 (M)"
           >
             <Flag className="w-3.5 h-3.5" />
             打标
           </button>
 
           <button
+            onClick={() => void freezeFrameAtPlayhead()}
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs text-sky-300 bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 transition"
+            title="在播放头位置插入 2s 视频定格帧"
+          >
+            <Snowflake className="w-3.5 h-3.5" />
+            定格
+          </button>
+
+          <button
+            disabled={
+              !selectedClip ||
+              (selectedClip.kind !== "video" && selectedClip.kind !== "audio") ||
+              selectedClip.freezeFrame
+            }
+            onClick={() => void toggleReverseSelected()}
+            className={`flex items-center gap-1 px-2 py-1 rounded text-xs border disabled:opacity-30 transition ${
+              selectedClip?.reversed
+                ? "bg-purple-500/25 text-purple-200 border-purple-400/60"
+                : "bg-studio-elevated text-studio-muted border-studio-border hover:text-purple-300"
+            }`}
+            title="开启 / 关闭选中片段倒放"
+          >
+            <Rewind className="w-3.5 h-3.5" />
+            倒放
+          </button>
+
+          <button
             disabled={!canDetachSelected}
             onClick={() => selectedClip && void detachAudio(selectedClip.id)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 disabled:opacity-30 disabled:cursor-not-allowed transition"
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 disabled:opacity-30 disabled:cursor-not-allowed transition"
             title="将选中视频的内嵌音轨分离到独立音频轨"
           >
             <Music className="w-3.5 h-3.5" />
-            提取音频
+            分离音频
           </button>
 
-          <div className="h-4 w-px bg-studio-border mx-1.5" />
+          <div className="h-4 w-px bg-studio-border mx-1" />
 
           <button
             onClick={() => addTrack("video")}
-            className="flex items-center gap-0.5 px-2 py-1 rounded text-[11px] text-studio-muted hover:text-sky-300 hover:bg-studio-elevated transition"
+            className="flex items-center gap-0.5 px-1.5 py-1 rounded text-[11px] text-studio-muted hover:text-sky-300 hover:bg-studio-elevated transition"
             title="新增视频轨"
           >
             <Plus className="w-3 h-3" />
-            视频轨
+            视频
           </button>
           <button
             onClick={() => addTrack("audio")}
-            className="flex items-center gap-0.5 px-2 py-1 rounded text-[11px] text-studio-muted hover:text-emerald-300 hover:bg-studio-elevated transition"
+            className="flex items-center gap-0.5 px-1.5 py-1 rounded text-[11px] text-studio-muted hover:text-emerald-300 hover:bg-studio-elevated transition"
             title="新增音频轨"
           >
             <Plus className="w-3 h-3" />
-            音频轨
+            音频
           </button>
           <button
             onClick={() => addTrack("text")}
-            className="flex items-center gap-0.5 px-2 py-1 rounded text-[11px] text-studio-muted hover:text-amber-300 hover:bg-studio-elevated transition"
+            className="flex items-center gap-0.5 px-1.5 py-1 rounded text-[11px] text-studio-muted hover:text-amber-300 hover:bg-studio-elevated transition"
             title="新增文字轨"
           >
             <Plus className="w-3 h-3" />
-            文字轨
+            文字
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {selectedClipIds.length > 1 && (
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#00D1FF]/15 text-[#00D1FF] border border-[#00D1FF]/30">
+              已选 {selectedClipIds.length} 段
+            </span>
+          )}
           <button
             onClick={toggleSnap}
             className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
@@ -1155,7 +1869,7 @@ export function TimelineCanvas() {
             磁吸
           </button>
 
-          <div className="flex items-center gap-1.5 ml-2">
+          <div className="flex items-center gap-1.5 ml-1">
             <button
               onClick={() => setZoom(zoomPxPerSec * 0.8)}
               className="p-1 rounded text-studio-muted hover:text-studio-text hover:bg-studio-elevated"
@@ -1168,7 +1882,7 @@ export function TimelineCanvas() {
               max={360}
               value={zoomPxPerSec}
               onChange={(e) => setZoom(Number(e.target.value))}
-              className="w-24 h-1.5"
+              className="w-20 h-1.5"
             />
             <button
               onClick={() => setZoom(zoomPxPerSec * 1.25)}
@@ -1325,6 +2039,10 @@ export function TimelineCanvas() {
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
+            onPointerLeave={() => {
+              hoverPendingRef.current = null;
+              setHoverPreview(null);
+            }}
             onDoubleClick={onDoubleClick}
             onContextMenu={onContextMenu}
             className="block w-full cursor-pointer"
@@ -1335,6 +2053,50 @@ export function TimelineCanvas() {
               ),
             }}
           />
+
+          {/* Floating Video Track Hover-Scrub Thumbnail Preview */}
+          {hoverPreview && !activeDrag && (
+            <div
+              style={{
+                left: Math.max(
+                  12,
+                  Math.min(
+                    (typeof window !== "undefined" ? window.innerWidth : 1200) - 224,
+                    hoverPreview.clientX - 106
+                  )
+                ),
+                top: Math.max(12, hoverPreview.anchorTopY - 154),
+              }}
+              className="fixed z-50 pointer-events-none w-[212px] rounded-lg bg-[#0B0D13]/95 border border-[#00D1FF]/60 shadow-2xl shadow-black/80 overflow-hidden backdrop-blur-md"
+            >
+              <div className="relative aspect-video bg-black flex items-center justify-center overflow-hidden">
+                {hoverPreview.thumbUrl ? (
+                  <img
+                    src={hoverPreview.thumbUrl}
+                    alt={hoverPreview.clipName}
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <Film className="w-6 h-6 text-studio-muted/50" />
+                )}
+                <div className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 border border-white/10 font-mono text-[10px] text-[#00D1FF]">
+                  {formatTimecode(hoverPreview.timelineUs, fps)}
+                </div>
+              </div>
+              <div className="px-2 py-1 flex items-center justify-between gap-1.5 text-[10px] bg-studio-panel/95 border-t border-studio-border/70">
+                <span className="text-studio-text truncate font-medium">
+                  {hoverPreview.clipName}
+                </span>
+                <span className="font-mono text-studio-muted shrink-0">
+                  {hoverPreview.freezeFrame
+                    ? "定格"
+                    : hoverPreview.reversed
+                      ? "倒放"
+                      : formatTimecode(hoverPreview.sourceUs, fps)}
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Floating Marker Editor Popover */}
           {editingMarker && (

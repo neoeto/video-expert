@@ -27,7 +27,8 @@ struct CompositeUniforms {
     mask_a: vec4<f32>,       // cx, cy, w, h
     mask_b: vec4<f32>,       // rot_rad, feather, inverted, 0.0
     lut_params: vec4<f32>,   // lut_size, lut_intensity, 0.0, 0.0
-    flags: vec4<u32>,        // blend_mode, mask_shape, lut_enabled, 0
+    crop_rect: vec4<f32>,    // crop_left, crop_right, crop_top, crop_bottom
+    flags: vec4<u32>,        // blend_mode, mask_shape, lut_enabled, flip_bits (bit0=H, bit1=V)
 };
 
 @group(0) @binding(0) var bg_tex: texture_2d<f32>;
@@ -160,16 +161,28 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         (unrot.y / (fit_h * sy)) + 0.5,
     );
 
-    let in_bounds = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
-    let clamped_uv = clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let in_crop =
+        src_uv.x >= u.crop_rect.x &&
+        src_uv.x <= (1.0 - u.crop_rect.y) &&
+        src_uv.y >= u.crop_rect.z &&
+        src_uv.y <= (1.0 - u.crop_rect.w);
+    let in_bounds = in_crop && src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
+
+    var sample_uv = clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    if ((u.flags.w & 1u) != 0u) {
+        sample_uv.x = 1.0 - sample_uv.x;
+    }
+    if ((u.flags.w & 2u) != 0u) {
+        sample_uv.y = 1.0 - sample_uv.y;
+    }
 
     // Sample source and 4-neighbor unsharp mask taps in uniform control flow
-    let fg_raw = textureSample(fg_tex, tex_sampler, clamped_uv);
+    let fg_raw = textureSample(fg_tex, tex_sampler, sample_uv);
     let texel = vec2<f32>(1.0 / src_w, 1.0 / src_h);
-    let n_left = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
-    let n_right = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
-    let n_up = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
-    let n_down = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let n_left = textureSample(fg_tex, tex_sampler, clamp(sample_uv + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let n_right = textureSample(fg_tex, tex_sampler, clamp(sample_uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let n_up = textureSample(fg_tex, tex_sampler, clamp(sample_uv + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let n_down = textureSample(fg_tex, tex_sampler, clamp(sample_uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
 
     var fg_rgb = fg_raw.rgb;
     if (u.color_b.w > 0.001) {
@@ -178,7 +191,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         fg_rgb = clamp(fg_rgb + detail * (u.color_b.w * 2.2), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    var graded = apply_color_grading(fg_rgb, clamped_uv);
+    var graded = apply_color_grading(fg_rgb, clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
 
     // 3D LUT trilinear lookup (half-texel centered) in uniform control flow
     let lut_n = max(u.lut_params.x, 2.0);
@@ -194,7 +207,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return bg;
     }
 
-    let mask_a = eval_mask(clamped_uv);
+    let mask_a = eval_mask(clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
     let src_alpha = clamp(fg_raw.a * u.transform_b.y * mask_a, 0.0, 1.0);
 
     let blended_rgb = apply_blend_mode(bg.rgb, graded, u.flags.x);

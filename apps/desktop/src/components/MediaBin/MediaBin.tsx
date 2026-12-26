@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
+  AlertTriangle,
   Film,
+  GripVertical,
   Image as ImageIcon,
   Layers,
   Music,
@@ -9,7 +11,7 @@ import {
   Type,
   Upload,
 } from "lucide-react";
-import { useEditorStore } from "../../store/editorStore";
+import { type InternalDragPayload, useEditorStore } from "../../store/editorStore";
 import type { ColorGrading, TextContent, TransitionKind } from "../../types/editor";
 import { formatDurationShort, formatFileSize } from "../../utils/timecode";
 
@@ -170,6 +172,7 @@ export function MediaBin() {
   const [tab, setTab] = useState<BinTab>("media");
   const project = useEditorStore((s) => s.project);
   const thumbnails = useEditorStore((s) => s.thumbnails);
+  const missingAssetIds = useEditorStore((s) => s.missingAssetIds);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
   const getSelectedClip = useEditorStore((s) => s.getSelectedClip);
   const importMediaDialog = useEditorStore((s) => s.importMediaDialog);
@@ -177,13 +180,48 @@ export function MediaBin() {
   const addTextClipAtPlayhead = useEditorStore((s) => s.addTextClipAtPlayhead);
   const dispatchEdit = useEditorStore((s) => s.dispatchEdit);
   const openExportModal = useEditorStore((s) => s.openExportModal);
+  const openRelinkModal = useEditorStore((s) => s.openRelinkModal);
+  const startInternalDrag = useEditorStore((s) => s.startInternalDrag);
   const showToast = useEditorStore((s) => s.showToast);
 
+  // Pointer-threshold drag starter so clicks still work cleanly while drags stream smoothly to TimelineCanvas
+  const suppressedClickRef = useRef(false);
+
+  const armDrag = (payload: InternalDragPayload, e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!started && Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 6) {
+        started = true;
+        suppressedClickRef.current = true;
+        startInternalDrag(payload, ev.clientX, ev.clientY);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      if (started) {
+        setTimeout(() => {
+          suppressedClickRef.current = false;
+        }, 50);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
   const assets = project ? Object.values(project.assets) : [];
+  const missingSet = new Set(missingAssetIds);
 
   const applyTransition = async (kind: TransitionKind) => {
+    if (suppressedClickRef.current) return;
     if (!selectedClipId) {
-      showToast("请先在时间轴选中一个视频片段再应用转场", "info");
+      showToast("请先选中片段，或直接拖动转场到时间轴片段上", "info");
       return;
     }
     const ok = await dispatchEdit({
@@ -195,8 +233,9 @@ export function MediaBin() {
   };
 
   const applyFilter = async (color: ColorGrading, name: string) => {
+    if (suppressedClickRef.current) return;
     if (!selectedClipId) {
-      showToast("请先选中一个视频或图片片段再应用滤镜", "info");
+      showToast("请先选中片段，或直接拖动滤镜到时间轴片段上", "info");
       return;
     }
     const ok = await dispatchEdit({
@@ -208,9 +247,10 @@ export function MediaBin() {
   };
 
   const applyLutPreset = async (spec: string, name: string) => {
+    if (suppressedClickRef.current) return;
     const clip = getSelectedClip();
     if (!clip || (clip.kind !== "video" && clip.kind !== "image")) {
-      showToast("请先选中一个视频或图片片段再应用 3D LUT", "info");
+      showToast("请先选中视频/图片片段，或直接拖动 3D LUT 到时间轴片段上", "info");
       return;
     }
     const ok = await dispatchEdit({
@@ -233,7 +273,7 @@ export function MediaBin() {
   ];
 
   return (
-    <aside className="w-[310px] shrink-0 bg-studio-panel border-r border-studio-border flex flex-col overflow-hidden">
+    <aside className="w-[310px] shrink-0 bg-studio-panel border-r border-studio-border flex flex-col overflow-hidden select-none">
       {/* Category Tab Strip */}
       <div className="flex border-b border-studio-border px-2 pt-2 gap-1">
         {tabs.map((t) => {
@@ -265,32 +305,69 @@ export function MediaBin() {
               className="w-full py-2.5 px-3 rounded-lg border border-dashed border-[#00D1FF]/50 bg-[#00D1FF]/5 hover:bg-[#00D1FF]/15 text-[#00D1FF] text-xs font-medium flex items-center justify-center gap-2 transition"
             >
               <Upload className="w-4 h-4" />
-              导入视频 / 音频 / 图片素材
+              导入或拖入视频 / 音频 / 图片
             </button>
+
+            {missingAssetIds.length > 0 && (
+              <button
+                onClick={openRelinkModal}
+                className="w-full px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] flex items-center justify-between hover:bg-amber-500/25 transition"
+              >
+                <span className="flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  {missingAssetIds.length} 个素材文件缺失
+                </span>
+                <span className="underline">重连</span>
+              </button>
+            )}
 
             {assets.length === 0 ? (
               <div className="text-center py-12 px-4 text-studio-muted text-xs leading-relaxed">
                 <Film className="w-8 h-8 mx-auto mb-2 opacity-30" />
-                暂无素材，点击上方按钮导入 MP4 / MOV / WAV / MP3 / PNG，
+                点击上方按钮或直接从桌面拖入 MP4 / MOV / WAV / MP3 / PNG，
                 <br />
-                导入后可一键加入时间轴或提取音频。
+                导入后可直接拖动到时间轴指定轨道。
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2.5">
                 {assets.map((asset) => {
                   const thumb = thumbnails[asset.id];
+                  const isMissing = missingSet.has(asset.id);
                   return (
                     <div
                       key={asset.id}
-                      className="group rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 overflow-hidden flex flex-col transition"
+                      onPointerDown={(e) => {
+                        if ((e.target as HTMLElement).closest("button")) return;
+                        armDrag(
+                          {
+                            kind: "asset",
+                            assetId: asset.id,
+                            label: asset.name,
+                            durationUs:
+                              asset.kind === "image" && asset.durationUs <= 0
+                                ? 5_000_000
+                                : Math.max(asset.durationUs, 100_000),
+                            mediaKind: asset.kind,
+                          },
+                          e
+                        );
+                      }}
+                      className={`group rounded-lg bg-studio-elevated border overflow-hidden flex flex-col cursor-grab active:cursor-grabbing transition ${
+                        isMissing
+                          ? "border-amber-500/60"
+                          : "border-studio-border hover:border-[#00D1FF]/60"
+                      }`}
                     >
                       <div className="relative aspect-video bg-[#0A0B0F] flex items-center justify-center overflow-hidden">
-                        {thumb ? (
+                        {thumb && !isMissing ? (
                           <img
                             src={thumb}
                             alt={asset.name}
-                            className="w-full h-full object-cover"
+                            draggable={false}
+                            className="w-full h-full object-cover pointer-events-none"
                           />
+                        ) : isMissing ? (
+                          <AlertTriangle className="w-7 h-7 text-amber-400" />
                         ) : asset.kind === "audio" ? (
                           <Music className="w-7 h-7 text-emerald-400/70" />
                         ) : asset.kind === "image" ? (
@@ -300,44 +377,56 @@ export function MediaBin() {
                         )}
 
                         <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono text-white">
-                          {formatDurationShort(asset.durationUs)}
+                          {isMissing ? "缺失" : formatDurationShort(asset.durationUs)}
                         </span>
 
                         {/* Hover Quick Actions */}
                         <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-1.5">
-                          <button
-                            onClick={() => void addAssetToTimeline(asset.id)}
-                            className="p-1.5 rounded-full bg-[#00D1FF] text-[#081018] hover:scale-105 transition"
-                            title="添加到时间轴播放头位置"
-                          >
-                            <Plus className="w-4 h-4" />
-                          </button>
-                          {asset.hasAudio && (
+                          {isMissing ? (
                             <button
-                              onClick={() =>
-                                openExportModal("audio", {
-                                  assetId: asset.id,
-                                  startUs: null,
-                                  durationUs: null,
-                                })
-                              }
-                              className="p-1.5 rounded-full bg-emerald-500 text-[#05180D] hover:scale-105 transition"
-                              title="提取并导出此素材的音频文件"
+                              onClick={openRelinkModal}
+                              className="px-2 py-1 rounded bg-amber-400 text-[#0B0D12] text-[10px] font-semibold"
                             >
-                              <Music className="w-3.5 h-3.5" />
+                              重连文件
                             </button>
+                          ) : (
+                            <>
+                              <button
+                                onClick={() => void addAssetToTimeline(asset.id)}
+                                className="p-1.5 rounded-full bg-[#00D1FF] text-[#081018] hover:scale-105 transition"
+                                title="添加到时间轴播放头位置（也可直接拖动卡片落轨）"
+                              >
+                                <Plus className="w-4 h-4" />
+                              </button>
+                              {asset.hasAudio && (
+                                <button
+                                  onClick={() =>
+                                    openExportModal("audio", {
+                                      assetId: asset.id,
+                                      startUs: null,
+                                      durationUs: null,
+                                    })
+                                  }
+                                  className="p-1.5 rounded-full bg-emerald-500 text-[#05180D] hover:scale-105 transition"
+                                  title="提取并导出此素材的音频文件"
+                                >
+                                  <Music className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       </div>
 
                       <div className="p-1.5">
                         <div
-                          className="text-[11px] font-medium text-studio-text truncate"
+                          className="text-[11px] font-medium text-studio-text truncate flex items-center gap-1"
                           title={asset.name}
                         >
-                          {asset.name}
+                          <GripVertical className="w-3 h-3 text-studio-muted/50 shrink-0" />
+                          <span className="truncate">{asset.name}</span>
                         </div>
-                        <div className="text-[10px] text-studio-muted flex items-center justify-between mt-0.5">
+                        <div className="text-[10px] text-studio-muted flex items-center justify-between mt-0.5 pl-4">
                           <span>
                             {asset.width > 0 ? `${asset.width}×${asset.height}` : "纯音频"}
                           </span>
@@ -355,13 +444,23 @@ export function MediaBin() {
         {tab === "text" && (
           <div className="flex flex-col gap-2">
             <p className="text-[11px] text-studio-muted mb-1">
-              点击模板即可在当前播放头处插入 GPU 栅格化中文花字字幕：
+              点击插入播放头，或直接拖拽模板到时间轴指定位置：
             </p>
             {TEXT_PRESETS.map((item) => (
               <button
                 key={item.label}
-                onClick={() => void addTextClipAtPlayhead(item.preset)}
-                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-amber-400/60 hover:bg-studio-hover transition"
+                onPointerDown={(e) =>
+                  armDrag(
+                    { kind: "text", label: item.label, preset: item.preset },
+                    e
+                  )
+                }
+                onClick={() => {
+                  if (!suppressedClickRef.current) {
+                    void addTextClipAtPlayhead(item.preset);
+                  }
+                }}
+                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-amber-400/60 hover:bg-studio-hover cursor-grab active:cursor-grabbing transition"
               >
                 <div className="text-xs font-semibold text-amber-300 flex items-center justify-between">
                   <span>{item.label}</span>
@@ -376,13 +475,19 @@ export function MediaBin() {
         {tab === "transitions" && (
           <div className="flex flex-col gap-2">
             <p className="text-[11px] text-studio-muted mb-1">
-              选中相邻的后一段视频片段，点击应用实时 WGSL GPU 转场（可在右侧检视器精调时长或移除）：
+              点击应用到选中片段，或直接拖到时间轴相邻视频交界处：
             </p>
             {TRANSITION_LIST.map((tr) => (
               <button
                 key={tr.kind}
+                onPointerDown={(e) =>
+                  armDrag(
+                    { kind: "transition", label: tr.name, transitionKind: tr.kind },
+                    e
+                  )
+                }
                 onClick={() => void applyTransition(tr.kind)}
-                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 hover:bg-studio-hover transition"
+                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 hover:bg-studio-hover cursor-grab active:cursor-grabbing transition"
               >
                 <div className="text-xs font-medium text-studio-text">{tr.name}</div>
                 <div className="text-[11px] text-studio-muted mt-0.5">{tr.desc}</div>
@@ -394,13 +499,19 @@ export function MediaBin() {
         {tab === "filters" && (
           <div className="flex flex-col gap-2">
             <p className="text-[11px] text-studio-muted mb-1">
-              选中视频/图片片段，一键应用 GPU 实时调色风格（可在右侧检视器精调）：
+              点击或直接拖动到时间轴视频片段，一键应用 GPU 实时调色风格：
             </p>
             {FILTER_PRESETS.map((fp) => (
               <button
                 key={fp.name}
+                onPointerDown={(e) =>
+                  armDrag(
+                    { kind: "filter", label: fp.name, color: fp.color },
+                    e
+                  )
+                }
                 onClick={() => void applyFilter(fp.color, fp.name)}
-                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 hover:bg-studio-hover transition flex items-center justify-between"
+                className="text-left p-3 rounded-lg bg-studio-elevated border border-studio-border hover:border-[#00D1FF]/60 hover:bg-studio-hover cursor-grab active:cursor-grabbing transition flex items-center justify-between"
               >
                 <div>
                   <div className="text-xs font-medium text-studio-text">{fp.name}</div>
@@ -413,13 +524,19 @@ export function MediaBin() {
             ))}
 
             <div className="pt-2 mt-1 border-t border-studio-border text-[11px] font-semibold text-studio-text">
-              内置电影 3D LUT（右侧可导入 .cube）
+              内置电影 3D LUT（可拖到片段或右侧导入 .cube）
             </div>
             {BUILTIN_LUT_PRESETS.map((lut) => (
               <button
                 key={lut.spec}
+                onPointerDown={(e) =>
+                  armDrag(
+                    { kind: "lut", label: lut.name, lutSpec: lut.spec },
+                    e
+                  )
+                }
                 onClick={() => void applyLutPreset(lut.spec, lut.name)}
-                className="text-left p-2.5 rounded-lg bg-studio-elevated border border-studio-border hover:border-amber-400/60 hover:bg-studio-hover transition flex items-center justify-between"
+                className="text-left p-2.5 rounded-lg bg-studio-elevated border border-studio-border hover:border-amber-400/60 hover:bg-studio-hover cursor-grab active:cursor-grabbing transition flex items-center justify-between"
               >
                 <div>
                   <div className="text-xs font-medium text-amber-300">{lut.name}</div>

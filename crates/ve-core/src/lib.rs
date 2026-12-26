@@ -4,7 +4,7 @@ pub mod evaluator;
 pub mod model;
 pub mod time;
 
-pub use commands::{CommandHistory, EditCommand, EditResult};
+pub use commands::{ClipMoveItem, CommandHistory, EditCommand, EditResult};
 pub use error::{CoreError, CoreResult};
 pub use evaluator::{
     AudioLayerPlan, RenderLayer, RenderPlan, TextLayerPlan, TransitionEval, VideoLayerPlan,

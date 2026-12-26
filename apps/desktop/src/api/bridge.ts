@@ -5,6 +5,9 @@ import type {
   EditCommand,
   ExportProgress,
   ProjectSnapshot,
+  RecentProjectEntry,
+  RecoveryInfo,
+  RelinkResult,
   TimeUs,
   VideoExportRequest,
   WaveformData,
@@ -34,12 +37,36 @@ export const api = {
     return invoke<ProjectSnapshot>("new_project", { name });
   },
 
-  async saveProject(path: string): Promise<void> {
-    return invoke<void>("save_project", { path });
+  async saveProject(path: string): Promise<ProjectSnapshot> {
+    return invoke<ProjectSnapshot>("save_project", { path });
   },
 
   async openProject(path: string): Promise<ProjectSnapshot> {
     return invoke<ProjectSnapshot>("open_project", { path });
+  },
+
+  async listRecentProjects(): Promise<RecentProjectEntry[]> {
+    return invoke<RecentProjectEntry[]>("list_recent_projects");
+  },
+
+  async autosaveProject(): Promise<void> {
+    return invoke<void>("autosave_project");
+  },
+
+  async getRecoveryInfo(): Promise<RecoveryInfo | null> {
+    return invoke<RecoveryInfo | null>("get_recovery_info");
+  },
+
+  async restoreAutosave(): Promise<ProjectSnapshot> {
+    return invoke<ProjectSnapshot>("restore_autosave");
+  },
+
+  async discardAutosave(): Promise<void> {
+    return invoke<void>("discard_autosave");
+  },
+
+  async relinkAsset(assetId: string, newPath: string): Promise<RelinkResult> {
+    return invoke<RelinkResult>("relink_asset", { assetId, newPath });
   },
 
   async importMediaFiles(paths: string[]): Promise<ProjectSnapshot> {
@@ -207,6 +234,14 @@ export const api = {
       multiple: false,
       title: "导入 3D LUT (.cube) 调色文件",
       filters: [{ name: "3D LUT (.cube)", extensions: ["cube"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  async pickRelinkFile(fileName: string): Promise<string | null> {
+    const selected = await open({
+      multiple: false,
+      title: `重新定位缺失素材：${fileName}`,
     });
     return typeof selected === "string" ? selected : null;
   },
