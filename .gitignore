@@ -29,3 +29,9 @@ apps/desktop/src-tauri/tauri.ffmpeg.conf.json
 *.mp3
 *.aac
 *.flac
+
+# Local code signing certificates & secrets (NEVER commit)
+.secrets-local/
+*.p12
+*.pfx
+*.p12.base64.txt

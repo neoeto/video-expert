@@ -25,15 +25,34 @@ jobs:
           - label: macOS Apple Silicon (arm64)
             os: macos-latest
             target: aarch64-apple-darwin
+            dmg_arch: aarch64
             artifact_name: video-expert-macos-arm64
           - label: Windows (x64)
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            dmg_arch: x64
             artifact_name: video-expert-windows-x64
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check fixed self-signed certificate configuration
+        id: signing
+        shell: bash
+        env:
+          SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if [ -n "${SIGNING_CERT_BASE64:-}" ] && [ -n "${SIGNING_CERT_PASSWORD:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "🔐 Fixed self-signed code signing ENABLED."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️ SIGNING_CERT_BASE64 / SIGNING_CERT_PASSWORD secrets not set."
+            echo "   Falling back to unsigned (Windows) / ad-hoc (macOS) build."
+            echo "   Run 'bash scripts/generate-self-signed-cert.sh' locally to generate a fixed certificate."
+          fi
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -58,20 +77,24 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Sync version from Git tag
+        id: version
         shell: bash
         run: |
-          node <<'EOF'
+          VERSION=$(node <<'EOF'
           const fs = require("fs");
           const rawTag = process.env.GITHUB_REF_NAME || "";
-          const version = rawTag.replace(/^v/, "");
-          console.log("Release version:", version);
+          const tagVer = rawTag.replace(/^v/, "");
           const confPath = "apps/desktop/src-tauri/tauri.conf.json";
           const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
-          if (/^\d+\.\d+\.\d+/.test(version)) {
-            conf.version = version;
+          if (/^\d+\.\d+\.\d+/.test(tagVer)) {
+            conf.version = tagVer;
             fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
           }
+          process.stdout.write(conf.version);
           EOF
+          )
+          echo "Release version: $VERSION"
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
 
       # --- macOS: Install Homebrew FFmpeg & relocate into self-contained bundle ---
       - name: Install FFmpeg & pkg-config (macOS)
@@ -96,13 +119,63 @@ jobs:
           $env:FFMPEG_SHARED_DIR = $innerDir
           pnpm prepare:ffmpeg
 
+      # --- Windows: Decode fixed .p12/.pfx & inject Tauri signCommand overlay ---
+      - name: Configure Windows fixed self-signed signing
+        if: runner.os == 'Windows' && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          $cleanB64 = $env:SIGNING_CERT_BASE64 -replace '\s+', ''
+          $certBytes = [System.Convert]::FromBase64String($cleanB64)
+          [System.IO.File]::WriteAllBytes($pfxPath, $certBytes)
+          Write-Host "🔐 Decoded Windows signing certificate to $pfxPath"
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const confPath = path.resolve("apps/desktop/src-tauri/tauri.ffmpeg.conf.json");
+            const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+            conf.bundle = conf.bundle || {};
+            conf.bundle.windows = Object.assign({}, conf.bundle.windows, {
+              signCommand: {
+                cmd: "node",
+                args: [path.resolve("scripts/sign-windows.mjs"), "%1"]
+              }
+            });
+            fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+          '
+
       # --- Build Tauri Release with bundled FFmpeg ---
+      # On macOS with fixed signing enabled, build only `.app` here so we can sign the
+      # entire bundle inside-out with our fixed self-signed cert before packaging `.dmg`.
       - name: Build Tauri release bundle
+        shell: bash
         env:
           VE_USE_BUNDLED_FFMPEG: "1"
-        run: pnpm --filter desktop tauri build --target ${{ matrix.target }} --config src-tauri/tauri.ffmpeg.conf.json
+          WINDOWS_PFX_PATH: ${{ runner.temp }}/signing.pfx
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if [ "${{ runner.os }}" == "macOS" ] && [ "${{ steps.signing.outputs.enabled }}" == "true" ]; then
+            pnpm --filter desktop tauri build --bundles app --target ${{ matrix.target }} --config src-tauri/tauri.ffmpeg.conf.json
+          else
+            pnpm --filter desktop tauri build --target ${{ matrix.target }} --config src-tauri/tauri.ffmpeg.conf.json
+          fi
 
-      # --- macOS Zero-Dependency Mach-O Audit ---
+      # --- macOS: Sign `.app` inside-out with fixed certificate & package signed `.dmg` ---
+      - name: Sign macOS app bundle & package signed DMG
+        if: runner.os == 'macOS' && steps.signing.outputs.enabled == 'true'
+        shell: bash
+        env:
+          SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          APP_PATH="target/${{ matrix.target }}/release/bundle/macos/VideoExpert.app"
+          DMG_PATH="target/${{ matrix.target }}/release/bundle/dmg/VideoExpert_${{ steps.version.outputs.value }}_${{ matrix.dmg_arch }}.dmg"
+          bash scripts/sign-macos.sh "$APP_PATH" "$DMG_PATH"
+
+      # --- macOS Zero-Dependency Mach-O Audit (runs after signing) ---
       - name: Verify zero external dependencies (macOS)
         if: runner.os == 'macOS'
         env:
@@ -121,6 +194,41 @@ jobs:
             cp target/${{ matrix.target }}/release/bundle/msi/*.msi release-artifacts/ 2>/dev/null || true
           fi
           ls -lh release-artifacts/
+
+      # --- Windows: Verify Authenticode signature is embedded with fixed cert ---
+      - name: Verify Windows Authenticode signatures
+        if: runner.os == 'Windows' && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "release-artifacts" -Include *.exe, *.msi -Recurse
+          if (-not $files) {
+            throw "No Windows installer artifacts found to verify."
+          }
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            Write-Host "File       : $($f.Name)"
+            Write-Host "Status     : $($sig.Status)"
+            if (-not $sig.SignerCertificate) {
+              throw "Artifact is NOT signed: $($f.FullName)"
+            }
+            if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch") {
+              throw "Invalid signature ($($sig.Status)) on: $($f.FullName)"
+            }
+            Write-Host "Subject    : $($sig.SignerCertificate.Subject)"
+            Write-Host "Thumbprint : $($sig.SignerCertificate.Thumbprint)"
+            Write-Host "Timestamp  : $($sig.TimeStamperCertificate.Subject)"
+            Write-Host "---"
+          }
+
+      # --- Cleanup temporary Windows PFX ---
+      - name: Cleanup Windows signing certificate
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          if (Test-Path $pfxPath) {
+            Remove-Item -Force $pfxPath
+          }
 
       - name: Upload platform build artifacts
         uses: actions/upload-artifact@v4
