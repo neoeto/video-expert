@@ -79,6 +79,7 @@ interface EditorState {
   recentProjects: RecentProjectEntry[];
   recoveryInfo: RecoveryInfo | null;
   relinkModalOpen: boolean;
+  helpModalOpen: boolean;
 
   playheadUs: TimeUs;
   playing: boolean;
@@ -120,6 +121,9 @@ interface EditorState {
   autosaveNow: () => Promise<void>;
   openRelinkModal: () => void;
   closeRelinkModal: () => void;
+  openHelpModal: () => void;
+  closeHelpModal: () => void;
+  toggleHelpModal: () => void;
   relinkAssetDialog: (assetId: string) => Promise<void>;
 
   importMediaDialog: () => Promise<void>;
@@ -284,6 +288,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   recentProjects: [],
   recoveryInfo: null,
   relinkModalOpen: false,
+  helpModalOpen: false,
 
   playheadUs: 0,
   playing: false,
@@ -501,6 +506,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   closeRelinkModal() {
     set({ relinkModalOpen: false });
+  },
+
+  openHelpModal() {
+    set({ helpModalOpen: true });
+  },
+
+  closeHelpModal() {
+    set({ helpModalOpen: false });
+  },
+
+  toggleHelpModal() {
+    set((s) => ({ helpModalOpen: !s.helpModalOpen }));
   },
 
   async relinkAssetDialog(assetId: string) {

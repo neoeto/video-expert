@@ -6,6 +6,7 @@ import {
   Download,
   FilePlus2,
   FolderOpen,
+  HelpCircle,
   Music,
   Save,
 } from "lucide-react";
@@ -26,6 +27,7 @@ export function TopBar() {
   const dispatchEdit = useEditorStore((s) => s.dispatchEdit);
   const openExportModal = useEditorStore((s) => s.openExportModal);
   const openRelinkModal = useEditorStore((s) => s.openRelinkModal);
+  const openHelpModal = useEditorStore((s) => s.openHelpModal);
 
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
@@ -199,6 +201,14 @@ export function TopBar() {
       </div>
 
       <div className="flex items-center gap-2">
+        <button
+          onClick={openHelpModal}
+          className="flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs text-studio-muted hover:text-[#00D1FF] hover:bg-studio-elevated border border-transparent hover:border-studio-border transition"
+          title="使用帮助与快捷键指南 (? / F1)"
+        >
+          <HelpCircle className="w-3.5 h-3.5" />
+          帮助
+        </button>
         <button
           onClick={() => openExportModal("audio")}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 transition"

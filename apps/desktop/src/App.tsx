@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Upload } from "lucide-react";
 import { isTauriRuntime } from "./api/bridge";
 import { ExportModal } from "./components/Export/ExportModal";
+import { HelpModal } from "./components/Help/HelpModal";
 import { InspectorPanel } from "./components/Inspector/InspectorPanel";
 import { MediaBin } from "./components/MediaBin/MediaBin";
 import { PreviewMonitor } from "./components/Preview/PreviewMonitor";
@@ -180,6 +181,9 @@ export function App() {
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         store.stepFrame(1);
+      } else if (e.key === "?" || e.key === "F1") {
+        e.preventDefault();
+        store.toggleHelpModal();
       } else if (key === "n" && !mod) {
         e.preventDefault();
         store.toggleSnap();
@@ -212,6 +216,7 @@ export function App() {
 
       <ExportModal />
       <ProjectModals />
+      <HelpModal />
 
       {/* Floating Internal Drag Ghost Pill */}
       {activeDrag && (
