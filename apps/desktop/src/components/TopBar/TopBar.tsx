@@ -4,9 +4,9 @@ import {
   FolderOpen,
   Music,
   Save,
-  Sparkles,
 } from "lucide-react";
 import { useEditorStore } from "../../store/editorStore";
+import { AppLogo } from "./AppLogo";
 
 export function TopBar() {
   const project = useEditorStore((s) => s.project);
@@ -25,9 +25,7 @@ export function TopBar() {
     <header className="h-12 bg-studio-panel border-b border-studio-border px-4 flex items-center justify-between shrink-0">
       <div className="flex items-center gap-3">
         <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#00D1FF] to-[#2563EB] flex items-center justify-center shadow-lg shadow-cyan-500/20">
-            <Sparkles className="w-4 h-4 text-white" />
-          </div>
+          <AppLogo className="w-7 h-7 shrink-0" />
           <span className="font-semibold tracking-tight text-sm text-studio-text">
             VideoExpert
           </span>
