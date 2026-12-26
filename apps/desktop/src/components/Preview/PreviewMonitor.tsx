@@ -161,6 +161,7 @@ export function PreviewMonitor() {
     origX: number;
     origY: number;
     clipId: string;
+    coalesceKey: string;
   } | null>(null);
 
   const onCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -173,6 +174,7 @@ export function PreviewMonitor() {
       origX: clip.transform.x,
       origY: clip.transform.y,
       clipId: clip.id,
+      coalesceKey: `preview-drag:${clip.id}:${Date.now()}`,
     };
   };
 
@@ -196,7 +198,7 @@ export function PreviewMonitor() {
           y: Number((drag.origY + dy).toFixed(3)),
         },
       },
-      true
+      { quiet: true, coalesceKey: drag.coalesceKey }
     );
   };
 

@@ -158,11 +158,20 @@ const FILTER_PRESETS: Array<{ name: string; badge: string; color: ColorGrading }
   },
 ];
 
+const BUILTIN_LUT_PRESETS: Array<{ name: string; badge: string; spec: string }> = [
+  { name: "电影青橙 LUT", badge: "3D LUT · Teal & Orange", spec: "builtin://cinematic-teal-orange" },
+  { name: "柯达 2383 胶片", badge: "3D LUT · Kodak 2383", spec: "builtin://kodak-2383" },
+  { name: "富士反转色彩", badge: "3D LUT · Fuji Velvia", spec: "builtin://fuji-velvia" },
+  { name: "复古哑光质感", badge: "3D LUT · Vintage Matte", spec: "builtin://vintage-matte" },
+  { name: "银盐暗黑电影", badge: "3D LUT · Noir Cinema", spec: "builtin://noir-cinema" },
+];
+
 export function MediaBin() {
   const [tab, setTab] = useState<BinTab>("media");
   const project = useEditorStore((s) => s.project);
   const thumbnails = useEditorStore((s) => s.thumbnails);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const getSelectedClip = useEditorStore((s) => s.getSelectedClip);
   const importMediaDialog = useEditorStore((s) => s.importMediaDialog);
   const addAssetToTimeline = useEditorStore((s) => s.addAssetToTimeline);
   const addTextClipAtPlayhead = useEditorStore((s) => s.addTextClipAtPlayhead);
@@ -196,6 +205,24 @@ export function MediaBin() {
       color,
     });
     if (ok) showToast(`已应用调色预设：${name}`, "success");
+  };
+
+  const applyLutPreset = async (spec: string, name: string) => {
+    const clip = getSelectedClip();
+    if (!clip || (clip.kind !== "video" && clip.kind !== "image")) {
+      showToast("请先选中一个视频或图片片段再应用 3D LUT", "info");
+      return;
+    }
+    const ok = await dispatchEdit({
+      type: "updateClipColor",
+      clipId: clip.id,
+      color: {
+        ...clip.color,
+        lutPath: spec,
+        lutIntensity: clip.color.lutIntensity > 0 ? clip.color.lutIntensity : 1,
+      },
+    });
+    if (ok) showToast(`已应用 3D LUT：${name}`, "success");
   };
 
   const tabs: Array<{ id: BinTab; label: string; icon: typeof Film }> = [
@@ -349,7 +376,7 @@ export function MediaBin() {
         {tab === "transitions" && (
           <div className="flex flex-col gap-2">
             <p className="text-[11px] text-studio-muted mb-1">
-              选中相邻的后一段视频片段，点击应用实时 WGSL GPU 转场：
+              选中相邻的后一段视频片段，点击应用实时 WGSL GPU 转场（可在右侧检视器精调时长或移除）：
             </p>
             {TRANSITION_LIST.map((tr) => (
               <button
@@ -382,6 +409,25 @@ export function MediaBin() {
                   </div>
                 </div>
                 <Palette className="w-4 h-4 text-[#00D1FF]/70" />
+              </button>
+            ))}
+
+            <div className="pt-2 mt-1 border-t border-studio-border text-[11px] font-semibold text-studio-text">
+              内置电影 3D LUT（右侧可导入 .cube）
+            </div>
+            {BUILTIN_LUT_PRESETS.map((lut) => (
+              <button
+                key={lut.spec}
+                onClick={() => void applyLutPreset(lut.spec, lut.name)}
+                className="text-left p-2.5 rounded-lg bg-studio-elevated border border-studio-border hover:border-amber-400/60 hover:bg-studio-hover transition flex items-center justify-between"
+              >
+                <div>
+                  <div className="text-xs font-medium text-amber-300">{lut.name}</div>
+                  <div className="text-[10px] font-mono text-studio-muted mt-0.5">
+                    {lut.badge}
+                  </div>
+                </div>
+                <Palette className="w-3.5 h-3.5 text-amber-400/70" />
               </button>
             ))}
           </div>

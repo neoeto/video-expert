@@ -4,7 +4,8 @@ use uuid::Uuid;
 use crate::error::{CoreError, CoreResult};
 use crate::model::{
     AudioSettings, BlendMode, Clip, ClipKind, ColorGrading, Keyframe, MaskConfig, MediaAsset,
-    Project, ProjectSettings, TextContent, Track, TrackKind, Transform2D, Transition,
+    Project, ProjectSettings, TextContent, TimelineMarker, Track, TrackKind, Transform2D,
+    Transition,
 };
 use crate::time::TimeUs;
 
@@ -25,6 +26,10 @@ pub enum EditCommand {
     },
     RemoveTrack {
         track_id: String,
+    },
+    RenameTrack {
+        track_id: String,
+        name: String,
     },
     SetTrackFlags {
         track_id: String,
@@ -110,6 +115,36 @@ pub enum EditCommand {
         property: String,
         time_offset_us: TimeUs,
     },
+    MoveKeyframesAtTime {
+        clip_id: String,
+        from_offset_us: TimeUs,
+        to_offset_us: TimeUs,
+    },
+    RemoveKeyframesAtTime {
+        clip_id: String,
+        time_offset_us: TimeUs,
+    },
+    AddMarker {
+        time_us: TimeUs,
+        label: String,
+        color: String,
+    },
+    UpdateMarker {
+        marker_id: String,
+        time_us: Option<TimeUs>,
+        label: Option<String>,
+        color: Option<String>,
+    },
+    RemoveMarker {
+        marker_id: String,
+    },
+    UnlinkClip {
+        clip_id: String,
+    },
+    LinkClips {
+        clip_a_id: String,
+        clip_b_id: String,
+    },
     UpdateProjectSettings {
         settings: ProjectSettings,
     },
@@ -120,6 +155,7 @@ pub enum EditCommand {
 pub struct EditResult {
     pub created_clip_ids: Vec<String>,
     pub created_track_id: Option<String>,
+    pub created_marker_id: Option<String>,
     pub can_undo: bool,
     pub can_redo: bool,
 }
@@ -129,6 +165,7 @@ pub struct CommandHistory {
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
     max_depth: usize,
+    last_coalesce_key: Option<String>,
 }
 
 impl Default for CommandHistory {
@@ -143,6 +180,7 @@ impl CommandHistory {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_depth: max_depth.max(1),
+            last_coalesce_key: None,
         }
     }
 
@@ -157,18 +195,40 @@ impl CommandHistory {
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.last_coalesce_key = None;
     }
 
     pub fn execute(&mut self, project: &mut Project, cmd: EditCommand) -> CoreResult<EditResult> {
-        let before = project.clone();
-        let mut res = apply_command(project, cmd)?;
+        self.execute_with_coalesce(project, cmd, None)
+    }
 
-        self.undo_stack.push(before);
-        if self.undo_stack.len() > self.max_depth {
-            self.undo_stack.remove(0);
-        }
+    /// Executes an edit command with optional transaction coalescing.
+    /// Consecutive edits sharing the same `coalesce_key` (e.g. a single slider drag gesture)
+    /// collapse into a single undo entry pointing to the state before the gesture began.
+    pub fn execute_with_coalesce(
+        &mut self,
+        project: &mut Project,
+        cmd: EditCommand,
+        coalesce_key: Option<&str>,
+    ) -> CoreResult<EditResult> {
+        let should_coalesce = coalesce_key.is_some()
+            && self.last_coalesce_key.as_deref() == coalesce_key
+            && !self.undo_stack.is_empty();
+
+        let mut res = if should_coalesce {
+            apply_command(project, cmd)?
+        } else {
+            let before = project.clone();
+            let res = apply_command(project, cmd)?;
+            self.undo_stack.push(before);
+            if self.undo_stack.len() > self.max_depth {
+                self.undo_stack.remove(0);
+            }
+            self.last_coalesce_key = coalesce_key.map(str::to_string);
+            res
+        };
+
         self.redo_stack.clear();
-
         res.can_undo = self.can_undo();
         res.can_redo = self.can_redo();
         Ok(res)
@@ -178,6 +238,7 @@ impl CommandHistory {
         let prev = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
         let current = std::mem::replace(project, prev);
         self.redo_stack.push(current);
+        self.last_coalesce_key = None;
         Ok(EditResult {
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
@@ -189,6 +250,7 @@ impl CommandHistory {
         let next = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
         let current = std::mem::replace(project, next);
         self.undo_stack.push(current);
+        self.last_coalesce_key = None;
         Ok(EditResult {
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
@@ -289,6 +351,11 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
         }
 
         EditCommand::RemoveTrack { track_id } => {
+            if project.timeline.tracks.len() <= 1 {
+                return Err(CoreError::InvalidParams(
+                    "cannot remove the last remaining track".into(),
+                ));
+            }
             let idx = project
                 .timeline
                 .tracks
@@ -296,7 +363,30 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
                 .position(|t| t.id == track_id)
                 .ok_or_else(|| CoreError::TrackNotFound(track_id.clone()))?;
             ensure_track_unlocked(&project.timeline.tracks[idx])?;
-            project.timeline.tracks.remove(idx);
+            let removed_track = project.timeline.tracks.remove(idx);
+            for removed_clip in &removed_track.clips {
+                if let Some(linked_id) = &removed_clip.linked_clip_id {
+                    if let Some((lti, lci)) = project.find_clip_mut(linked_id) {
+                        project.timeline.tracks[lti].clips[lci].linked_clip_id = None;
+                    }
+                }
+            }
+        }
+
+        EditCommand::RenameTrack { track_id, name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidParams(
+                    "track name cannot be empty".into(),
+                ));
+            }
+            let track = project
+                .timeline
+                .tracks
+                .iter_mut()
+                .find(|t| t.id == track_id)
+                .ok_or(CoreError::TrackNotFound(track_id))?;
+            track.name = trimmed.to_string();
         }
 
         EditCommand::SetTrackFlags {
@@ -311,7 +401,7 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
                 .tracks
                 .iter_mut()
                 .find(|t| t.id == track_id)
-                .ok_or_else(|| CoreError::TrackNotFound(track_id))?;
+                .ok_or(CoreError::TrackNotFound(track_id))?;
             if let Some(v) = muted {
                 track.muted = v;
             }
@@ -489,6 +579,11 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
             ensure_track_unlocked(&project.timeline.tracks[ti])?;
 
             let removed = project.timeline.tracks[ti].clips.remove(ci);
+            if let Some(linked_id) = &removed.linked_clip_id {
+                if let Some((lti, lci)) = project.find_clip_mut(linked_id) {
+                    project.timeline.tracks[lti].clips[lci].linked_clip_id = None;
+                }
+            }
             if ripple {
                 let shift = removed.duration_us;
                 let removed_end = removed.timeline_end_us();
@@ -706,6 +801,161 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
             }
         }
 
+        EditCommand::MoveKeyframesAtTime {
+            clip_id,
+            from_offset_us,
+            to_offset_us,
+        } => {
+            let (ti, ci) = project
+                .find_clip_mut(&clip_id)
+                .ok_or(CoreError::ClipNotFound(clip_id))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti])?;
+            let clip = &mut project.timeline.tracks[ti].clips[ci];
+            let clamped_to = to_offset_us.clamp(0, clip.duration_us);
+            for list in clip.keyframes.values_mut() {
+                if let Some(idx) = list
+                    .iter()
+                    .position(|k| (k.time_offset_us - from_offset_us).abs() < 1_000)
+                {
+                    let mut moved = list.remove(idx);
+                    moved.time_offset_us = clamped_to;
+                    list.retain(|k| (k.time_offset_us - clamped_to).abs() >= 1_000);
+                    list.push(moved);
+                    list.sort_by_key(|k| k.time_offset_us);
+                }
+            }
+        }
+
+        EditCommand::RemoveKeyframesAtTime {
+            clip_id,
+            time_offset_us,
+        } => {
+            let (ti, ci) = project
+                .find_clip_mut(&clip_id)
+                .ok_or(CoreError::ClipNotFound(clip_id))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti])?;
+            let clip = &mut project.timeline.tracks[ti].clips[ci];
+            for list in clip.keyframes.values_mut() {
+                list.retain(|k| (k.time_offset_us - time_offset_us).abs() >= 1_000);
+            }
+        }
+
+        EditCommand::AddMarker {
+            time_us,
+            label,
+            color,
+        } => {
+            let id = Uuid::new_v4().to_string();
+            let marker = TimelineMarker {
+                id: id.clone(),
+                time_us: time_us.max(0),
+                label: if label.trim().is_empty() {
+                    "标记点".to_string()
+                } else {
+                    label.trim().to_string()
+                },
+                color: if color.trim().is_empty() {
+                    "#F59E0B".to_string()
+                } else {
+                    color
+                },
+            };
+            project.timeline.markers.push(marker);
+            project.timeline.markers.sort_by_key(|m| m.time_us);
+            result.created_marker_id = Some(id);
+        }
+
+        EditCommand::UpdateMarker {
+            marker_id,
+            time_us,
+            label,
+            color,
+        } => {
+            let marker = project
+                .timeline
+                .markers
+                .iter_mut()
+                .find(|m| m.id == marker_id)
+                .ok_or(CoreError::MarkerNotFound(marker_id))?;
+            if let Some(t) = time_us {
+                marker.time_us = t.max(0);
+            }
+            if let Some(l) = label {
+                let trimmed = l.trim();
+                marker.label = if trimmed.is_empty() {
+                    "标记点".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+            }
+            if let Some(c) = color {
+                if !c.trim().is_empty() {
+                    marker.color = c;
+                }
+            }
+            project.timeline.markers.sort_by_key(|m| m.time_us);
+        }
+
+        EditCommand::RemoveMarker { marker_id } => {
+            let idx = project
+                .timeline
+                .markers
+                .iter()
+                .position(|m| m.id == marker_id)
+                .ok_or(CoreError::MarkerNotFound(marker_id))?;
+            project.timeline.markers.remove(idx);
+        }
+
+        EditCommand::UnlinkClip { clip_id } => {
+            let (ti, ci) = project
+                .find_clip_mut(&clip_id)
+                .ok_or(CoreError::ClipNotFound(clip_id))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti])?;
+            let sibling_id = project.timeline.tracks[ti].clips[ci].linked_clip_id.take();
+            if let Some(sid) = sibling_id {
+                if let Some((sti, sci)) = project.find_clip_mut(&sid) {
+                    if !project.timeline.tracks[sti].locked {
+                        project.timeline.tracks[sti].clips[sci].linked_clip_id = None;
+                    }
+                }
+            }
+        }
+
+        EditCommand::LinkClips {
+            clip_a_id,
+            clip_b_id,
+        } => {
+            if clip_a_id == clip_b_id {
+                return Err(CoreError::InvalidParams(
+                    "cannot link a clip to itself".into(),
+                ));
+            }
+            let (ti_a, ci_a) = project
+                .find_clip_mut(&clip_a_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_a_id.clone()))?;
+            let (ti_b, ci_b) = project
+                .find_clip_mut(&clip_b_id)
+                .ok_or_else(|| CoreError::ClipNotFound(clip_b_id.clone()))?;
+            ensure_track_unlocked(&project.timeline.tracks[ti_a])?;
+            ensure_track_unlocked(&project.timeline.tracks[ti_b])?;
+
+            // Clear any old links on either side
+            let old_a = project.timeline.tracks[ti_a].clips[ci_a]
+                .linked_clip_id
+                .take();
+            let old_b = project.timeline.tracks[ti_b].clips[ci_b]
+                .linked_clip_id
+                .take();
+            for old_id in [old_a, old_b].into_iter().flatten() {
+                if let Some((oti, oci)) = project.find_clip_mut(&old_id) {
+                    project.timeline.tracks[oti].clips[oci].linked_clip_id = None;
+                }
+            }
+
+            project.timeline.tracks[ti_a].clips[ci_a].linked_clip_id = Some(clip_b_id);
+            project.timeline.tracks[ti_b].clips[ci_b].linked_clip_id = Some(clip_a_id);
+        }
+
         EditCommand::UpdateProjectSettings { settings } => {
             project.settings = settings;
         }
@@ -782,5 +1032,113 @@ mod tests {
                 ..
             }
         ));
+
+        let marker_cmd: EditCommand = serde_json::from_str(
+            r##"{
+                "type": "addMarker",
+                "timeUs": 2500000,
+                "label": "节拍点",
+                "color": "#00D1FF"
+            }"##,
+        )
+        .expect("should deserialize addMarker with camelCase fields");
+        assert!(matches!(
+            marker_cmd,
+            EditCommand::AddMarker {
+                time_us: 2_500_000,
+                ..
+            }
+        ));
+
+        let move_kf_cmd: EditCommand = serde_json::from_str(
+            r#"{
+                "type": "moveKeyframesAtTime",
+                "clipId": "clip-1",
+                "fromOffsetUs": 100000,
+                "toOffsetUs": 500000
+            }"#,
+        )
+        .expect("should deserialize moveKeyframesAtTime with camelCase fields");
+        assert!(matches!(
+            move_kf_cmd,
+            EditCommand::MoveKeyframesAtTime {
+                from_offset_us: 100_000,
+                to_offset_us: 500_000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn coalesced_commands_collapse_into_single_undo_step() {
+        let mut project = Project::new("CoalesceTest");
+        let mut history = CommandHistory::default();
+        let track_id = project.timeline.tracks[0].id.clone();
+
+        for i in 1..=5 {
+            history
+                .execute_with_coalesce(
+                    &mut project,
+                    EditCommand::RenameTrack {
+                        track_id: track_id.clone(),
+                        name: format!("轨道 {i}"),
+                    },
+                    Some("rename-gesture-1"),
+                )
+                .unwrap();
+        }
+        assert_eq!(project.timeline.tracks[0].name, "轨道 5");
+
+        // A single undo reverts the entire coalesced gesture back to original name
+        history.undo(&mut project).unwrap();
+        assert_eq!(project.timeline.tracks[0].name, "视频轨 1");
+        assert!(!history.can_undo());
+
+        // Redo restores the final coalesced state
+        history.redo(&mut project).unwrap();
+        assert_eq!(project.timeline.tracks[0].name, "轨道 5");
+    }
+
+    #[test]
+    fn markers_crud_and_undo_redo() {
+        let mut project = Project::new("MarkersTest");
+        let mut history = CommandHistory::default();
+
+        let add = history
+            .execute(
+                &mut project,
+                EditCommand::AddMarker {
+                    time_us: 3_000_000,
+                    label: "副歌开始".into(),
+                    color: "#F59E0B".into(),
+                },
+            )
+            .unwrap();
+        let marker_id = add.created_marker_id.expect("created marker id");
+        assert_eq!(project.timeline.markers.len(), 1);
+        assert_eq!(project.timeline.markers[0].label, "副歌开始");
+
+        history
+            .execute(
+                &mut project,
+                EditCommand::UpdateMarker {
+                    marker_id: marker_id.clone(),
+                    time_us: Some(4_500_000),
+                    label: Some("高潮".into()),
+                    color: Some("#00D1FF".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(project.timeline.markers[0].time_us, 4_500_000);
+        assert_eq!(project.timeline.markers[0].label, "高潮");
+
+        history
+            .execute(&mut project, EditCommand::RemoveMarker { marker_id })
+            .unwrap();
+        assert!(project.timeline.markers.is_empty());
+
+        history.undo(&mut project).unwrap();
+        assert_eq!(project.timeline.markers.len(), 1);
+        assert_eq!(project.timeline.markers[0].label, "高潮");
     }
 }

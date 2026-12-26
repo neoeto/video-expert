@@ -44,8 +44,11 @@ export function App() {
       } else if (e.key.toLowerCase() === "b") {
         e.preventDefault();
         void store.splitAtPlayhead();
+      } else if (e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        void store.addMarkerAtPlayhead();
       } else if (e.key === "Backspace" || e.key === "Delete") {
-        if (store.selectedClipId) {
+        if (store.selectedClipId || store.selectedKeyframe || store.selectedMarkerId) {
           e.preventDefault();
           void store.deleteSelected(e.shiftKey);
         }

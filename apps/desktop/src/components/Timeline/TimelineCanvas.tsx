@@ -3,6 +3,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  Flag,
   Lock,
   Magnet,
   Music,
@@ -15,11 +16,18 @@ import {
   Unlock,
   Volume2,
   VolumeX,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { useEditorStore } from "../../store/editorStore";
-import type { Clip, TimeUs, Track, TrackKind } from "../../types/editor";
+import type {
+  Clip,
+  TimelineMarker,
+  TimeUs,
+  Track,
+  TrackKind,
+} from "../../types/editor";
 import { formatTimecode, US_PER_SEC } from "../../utils/timecode";
 
 const RULER_HEIGHT = 28;
@@ -27,14 +35,27 @@ const TRACK_HEIGHT = 56;
 const TRACK_GAP = 6;
 const TRIM_HANDLE_PX = 9;
 const SNAP_THRESHOLD_PX = 10;
+const KF_HIT_RADIUS_PX = 8;
+
+const MARKER_COLORS = [
+  "#F59E0B",
+  "#00D1FF",
+  "#22C55E",
+  "#EC4899",
+  "#A855F7",
+  "#EF4444",
+];
 
 interface DragOperation {
-  mode: "scrub" | "move" | "trim-left" | "trim-right";
+  mode: "scrub" | "move" | "trim-left" | "trim-right" | "keyframe" | "marker";
   clipId?: string;
+  markerId?: string;
   origTrackIndex?: number;
   origStartUs?: TimeUs;
   origDurationUs?: TimeUs;
   origSourceInUs?: TimeUs;
+  origKfOffsetUs?: TimeUs;
+  origMarkerTimeUs?: TimeUs;
   speed?: number;
   startClientX: number;
   startClientY: number;
@@ -42,7 +63,23 @@ interface DragOperation {
   previewDurationUs?: TimeUs;
   previewSourceInUs?: TimeUs;
   previewTrackIndex?: number;
+  previewKfOffsetUs?: TimeUs;
+  previewMarkerTimeUs?: TimeUs;
   snapLineUs?: TimeUs | null;
+}
+
+function getUniqueKeyframeOffsets(clip: Clip): TimeUs[] {
+  const all = Object.values(clip.keyframes)
+    .flat()
+    .map((k) => k.timeOffsetUs)
+    .sort((a, b) => a - b);
+  const unique: TimeUs[] = [];
+  for (const offset of all) {
+    if (unique.length === 0 || Math.abs(offset - unique[unique.length - 1]) >= 1_000) {
+      unique.push(offset);
+    }
+  }
+  return unique;
 }
 
 export function TimelineCanvas() {
@@ -52,6 +89,8 @@ export function TimelineCanvas() {
   const durationUs = useEditorStore((s) => s.durationUs);
   const playheadUs = useEditorStore((s) => s.playheadUs);
   const selectedClipId = useEditorStore((s) => s.selectedClipId);
+  const selectedKeyframe = useEditorStore((s) => s.selectedKeyframe);
+  const selectedMarkerId = useEditorStore((s) => s.selectedMarkerId);
   const zoomPxPerSec = useEditorStore((s) => s.zoomPxPerSec);
   const snapEnabled = useEditorStore((s) => s.snapEnabled);
   const waveforms = useEditorStore((s) => s.waveforms);
@@ -61,12 +100,17 @@ export function TimelineCanvas() {
   const splitAtPlayhead = useEditorStore((s) => s.splitAtPlayhead);
   const deleteSelected = useEditorStore((s) => s.deleteSelected);
   const detachAudio = useEditorStore((s) => s.detachAudio);
+  const addMarkerAtPlayhead = useEditorStore((s) => s.addMarkerAtPlayhead);
   const dispatchEdit = useEditorStore((s) => s.dispatchEdit);
   const selectClip = useEditorStore((s) => s.selectClip);
+  const selectKeyframe = useEditorStore((s) => s.selectKeyframe);
+  const selectMarker = useEditorStore((s) => s.selectMarker);
+  const setInspectorTab = useEditorStore((s) => s.setInspectorTab);
   const setPlayhead = useEditorStore((s) => s.setPlayhead);
   const setZoom = useEditorStore((s) => s.setZoom);
   const toggleSnap = useEditorStore((s) => s.toggleSnap);
   const getSelectedClip = useEditorStore((s) => s.getSelectedClip);
+  const showToast = useEditorStore((s) => s.showToast);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -75,7 +119,20 @@ export function TimelineCanvas() {
   const [viewportSize, setViewportSize] = useState({ width: 900, height: 260 });
   const [, setDragTick] = useState(0);
 
+  // Inline track rename state
+  const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
+  const [editingTrackName, setEditingTrackName] = useState("");
+
+  // Floating marker editor popover state
+  const [editingMarker, setEditingMarker] = useState<{
+    id: string;
+    label: string;
+    color: string;
+    x: number;
+  } | null>(null);
+
   const tracks = project?.timeline.tracks ?? [];
+  const markers = project?.timeline.markers ?? [];
   const fps = project?.settings.fps ?? { num: 30, den: 1 };
 
   const usToX = useCallback(
@@ -105,8 +162,12 @@ export function TimelineCanvas() {
   }, []);
 
   const getSnapPoints = useCallback(
-    (excludeClipId?: string): TimeUs[] => {
+    (excludeClipId?: string, excludeMarkerId?: string): TimeUs[] => {
       const pts: TimeUs[] = [0, playheadUs];
+      for (const m of markers) {
+        if (m.id === excludeMarkerId) continue;
+        pts.push(m.timeUs);
+      }
       for (const track of tracks) {
         for (const c of track.clips) {
           if (c.id === excludeClipId) continue;
@@ -116,17 +177,21 @@ export function TimelineCanvas() {
       }
       return pts;
     },
-    [tracks, playheadUs]
+    [tracks, markers, playheadUs]
   );
 
   const applySnap = useCallback(
-    (rawUs: TimeUs, excludeClipId?: string): { snapped: TimeUs; guide: TimeUs | null } => {
+    (
+      rawUs: TimeUs,
+      excludeClipId?: string,
+      excludeMarkerId?: string
+    ): { snapped: TimeUs; guide: TimeUs | null } => {
       if (!snapEnabled) return { snapped: Math.max(0, rawUs), guide: null };
       const thresholdUs = (SNAP_THRESHOLD_PX / zoomPxPerSec) * US_PER_SEC;
       let best = Math.max(0, rawUs);
       let bestDist = thresholdUs + 1;
       let guide: TimeUs | null = null;
-      for (const pt of getSnapPoints(excludeClipId)) {
+      for (const pt of getSnapPoints(excludeClipId, excludeMarkerId)) {
         const d = Math.abs(rawUs - pt);
         if (d < bestDist) {
           bestDist = d;
@@ -148,7 +213,10 @@ export function TimelineCanvas() {
 
     const dpr = window.devicePixelRatio || 1;
     const w = viewportSize.width;
-    const h = Math.max(viewportSize.height, RULER_HEIGHT + tracks.length * (TRACK_HEIGHT + TRACK_GAP) + 32);
+    const h = Math.max(
+      viewportSize.height,
+      RULER_HEIGHT + tracks.length * (TRACK_HEIGHT + TRACK_GAP) + 32
+    );
 
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
@@ -172,7 +240,10 @@ export function TimelineCanvas() {
     // Adaptive ruler ticks
     const targetSecStep =
       zoomPxPerSec >= 180 ? 0.5 : zoomPxPerSec >= 80 ? 1 : zoomPxPerSec >= 35 ? 2 : 5;
-    const startSec = Math.max(0, Math.floor(scrollX / zoomPxPerSec / targetSecStep) * targetSecStep);
+    const startSec = Math.max(
+      0,
+      Math.floor(scrollX / zoomPxPerSec / targetSecStep) * targetSecStep
+    );
     const endSec = (scrollX + w) / zoomPxPerSec + targetSecStep;
 
     ctx.font = "10px 'JetBrains Mono', Menlo, monospace";
@@ -213,11 +284,22 @@ export function TimelineCanvas() {
       }
 
       for (const clip of track.clips) {
-        const isDragged = drag && drag.clipId === clip.id;
-        const startUs = isDragged && drag.previewStartUs !== undefined ? drag.previewStartUs : clip.timelineStartUs;
-        const durUs = isDragged && drag.previewDurationUs !== undefined ? drag.previewDurationUs : clip.durationUs;
+        const isDragged =
+          drag &&
+          (drag.mode === "move" || drag.mode === "trim-left" || drag.mode === "trim-right") &&
+          drag.clipId === clip.id;
+        const startUs =
+          isDragged && drag.previewStartUs !== undefined
+            ? drag.previewStartUs
+            : clip.timelineStartUs;
+        const durUs =
+          isDragged && drag.previewDurationUs !== undefined
+            ? drag.previewDurationUs
+            : clip.durationUs;
         const targetTrackIdx =
-          isDragged && drag.previewTrackIndex !== undefined ? drag.previewTrackIndex : tIdx;
+          isDragged && drag.previewTrackIndex !== undefined
+            ? drag.previewTrackIndex
+            : tIdx;
 
         const cy = RULER_HEIGHT + 4 + targetTrackIdx * (TRACK_HEIGHT + TRACK_GAP) + 3;
         const ch = TRACK_HEIGHT - 6;
@@ -292,35 +374,59 @@ export function TimelineCanvas() {
         ctx.fillStyle = "#F1F5F9";
         ctx.font = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
         ctx.textBaseline = "middle";
-        const badge =
-          clip.speed !== 1 ? ` ${clip.speed.toFixed(1)}x` : "";
+        const badge = clip.speed !== 1 ? ` ${clip.speed.toFixed(1)}x` : "";
         const detachedMark = clip.audioDetached ? " [静音/已分离]" : "";
-        ctx.fillText(`${clip.name}${badge}${detachedMark}`, cx + 8, cy + 9);
+        const linkMark = clip.linkedClipId ? " [关联]" : "";
+        ctx.fillText(`${clip.name}${badge}${detachedMark}${linkMark}`, cx + 8, cy + 9);
 
         // Transition indicator on left edge
         if (clip.transitionIn) {
-          const trW = Math.min(cw * 0.5, (clip.transitionIn.durationUs / US_PER_SEC) * zoomPxPerSec);
+          const trW = Math.min(
+            cw * 0.5,
+            Math.max(12, (clip.transitionIn.durationUs / US_PER_SEC) * zoomPxPerSec)
+          );
           ctx.fillStyle = "rgba(0, 209, 255, 0.28)";
           ctx.fillRect(cx, cy, trW, ch);
           ctx.fillStyle = "#00D1FF";
           ctx.fillRect(cx, cy, 3, ch);
         }
 
-        // Keyframe diamonds along clip bottom
-        const allKfOffsets = Object.values(clip.keyframes)
-          .flat()
-          .map((k) => k.timeOffsetUs);
-        for (const offset of allKfOffsets) {
-          const kx = cx + (offset / US_PER_SEC) * zoomPxPerSec;
-          const ky = cy + ch - 7;
-          ctx.fillStyle = "#FACC15";
+        // Interactive keyframe diamonds along clip bottom
+        const kfOffsets = getUniqueKeyframeOffsets(clip);
+        for (const origOffset of kfOffsets) {
+          const isKfDragged =
+            drag &&
+            drag.mode === "keyframe" &&
+            drag.clipId === clip.id &&
+            drag.origKfOffsetUs !== undefined &&
+            Math.abs(drag.origKfOffsetUs - origOffset) < 1_000;
+          const displayOffset =
+            isKfDragged && drag.previewKfOffsetUs !== undefined
+              ? drag.previewKfOffsetUs
+              : origOffset;
+          const isKfSelected =
+            selectedKeyframe !== null &&
+            selectedKeyframe.clipId === clip.id &&
+            Math.abs(selectedKeyframe.timeOffsetUs - origOffset) < 1_000;
+
+          const kx = cx + (displayOffset / US_PER_SEC) * zoomPxPerSec;
+          const ky = cy + ch - 8;
+          const r = isKfSelected ? 5.5 : 4.5;
+
+          ctx.fillStyle = isKfSelected ? "#00D1FF" : "#FACC15";
           ctx.beginPath();
-          ctx.moveTo(kx, ky - 4);
-          ctx.lineTo(kx + 4, ky);
-          ctx.lineTo(kx, ky + 4);
-          ctx.lineTo(kx - 4, ky);
+          ctx.moveTo(kx, ky - r);
+          ctx.lineTo(kx + r, ky);
+          ctx.lineTo(kx, ky + r);
+          ctx.lineTo(kx - r, ky);
           ctx.closePath();
           ctx.fill();
+
+          if (isKfSelected) {
+            ctx.strokeStyle = "#FFFFFF";
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+          }
         }
 
         ctx.restore();
@@ -339,6 +445,64 @@ export function TimelineCanvas() {
         }
       }
     });
+
+    // Draw Timeline Markers on ruler & subtle vertical guide lines across tracks
+    for (const marker of markers) {
+      const isMarkerDragged =
+        drag && drag.mode === "marker" && drag.markerId === marker.id;
+      const mTime =
+        isMarkerDragged && drag.previewMarkerTimeUs !== undefined
+          ? drag.previewMarkerTimeUs
+          : marker.timeUs;
+      const mx = Math.round(usToX(mTime)) + 0.5;
+      if (mx < -60 || mx > w + 60) continue;
+
+      const isSelected = marker.id === selectedMarkerId;
+
+      // Vertical translucent marker line across tracks
+      ctx.save();
+      ctx.strokeStyle = marker.color;
+      ctx.globalAlpha = isSelected ? 0.65 : 0.28;
+      ctx.lineWidth = isSelected ? 1.5 : 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(mx, RULER_HEIGHT);
+      ctx.lineTo(mx, h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Marker flag pill on ruler bottom half
+      ctx.save();
+      ctx.font = "600 9px -apple-system, BlinkMacSystemFont, sans-serif";
+      const text = marker.label.slice(0, 12);
+      const textW = ctx.measureText(text).width;
+      const pillW = Math.max(14, textW + 10);
+      const pillH = 14;
+      const pillY = RULER_HEIGHT - pillH - 1;
+
+      ctx.fillStyle = marker.color;
+      ctx.beginPath();
+      ctx.moveTo(mx, RULER_HEIGHT);
+      ctx.lineTo(mx - 4, pillY + pillH - 2);
+      ctx.lineTo(mx - 4, pillY);
+      ctx.lineTo(mx + pillW - 4, pillY);
+      ctx.lineTo(mx + pillW - 4, pillY + pillH - 2);
+      ctx.lineTo(mx + 4, pillY + pillH - 2);
+      ctx.closePath();
+      ctx.fill();
+
+      if (isSelected) {
+        ctx.strokeStyle = "#FFFFFF";
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = "#0A0D14";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, mx + 1, pillY + pillH / 2 - 0.5);
+      ctx.restore();
+    }
 
     // Snap vertical guide line
     if (drag && drag.snapLineUs !== null && drag.snapLineUs !== undefined) {
@@ -376,11 +540,14 @@ export function TimelineCanvas() {
   }, [
     viewportSize,
     tracks,
+    markers,
     scrollX,
     zoomPxPerSec,
     usToX,
     fps,
     selectedClipId,
+    selectedKeyframe,
+    selectedMarkerId,
     waveforms,
     playheadUs,
   ]);
@@ -389,11 +556,55 @@ export function TimelineCanvas() {
     drawTimeline();
   }, [drawTimeline]);
 
-  // Hit testing helper
+  // Hit test markers on the ruler
+  const hitTestMarker = (localX: number, localY: number): TimelineMarker | null => {
+    if (localY > RULER_HEIGHT + 2) return null;
+    for (let i = markers.length - 1; i >= 0; i--) {
+      const m = markers[i];
+      const mx = usToX(m.timeUs);
+      const pillW = Math.max(18, Math.min(12, m.label.length) * 8 + 14);
+      if (localX >= mx - 6 && localX <= mx + pillW) {
+        return m;
+      }
+    }
+    return null;
+  };
+
+  // Hit test keyframe diamonds along clip bottom
+  const hitTestKeyframe = (
+    localX: number,
+    localY: number
+  ): { trackIdx: number; clip: Clip; offsetUs: TimeUs } | null => {
+    if (localY < RULER_HEIGHT) return null;
+    const tIdx = Math.floor((localY - RULER_HEIGHT - 4) / (TRACK_HEIGHT + TRACK_GAP));
+    if (tIdx < 0 || tIdx >= tracks.length) return null;
+    const track = tracks[tIdx];
+    const cy = RULER_HEIGHT + 4 + tIdx * (TRACK_HEIGHT + TRACK_GAP) + 3;
+    const ch = TRACK_HEIGHT - 6;
+    const ky = cy + ch - 8;
+    if (Math.abs(localY - ky) > KF_HIT_RADIUS_PX) return null;
+
+    for (const clip of track.clips) {
+      const cx = usToX(clip.timelineStartUs);
+      for (const offsetUs of getUniqueKeyframeOffsets(clip)) {
+        const kx = cx + (offsetUs / US_PER_SEC) * zoomPxPerSec;
+        if (Math.abs(localX - kx) <= KF_HIT_RADIUS_PX) {
+          return { trackIdx: tIdx, clip, offsetUs };
+        }
+      }
+    }
+    return null;
+  };
+
+  // Hit test clips (and left transition strip)
   const hitTestClip = (
     localX: number,
     localY: number
-  ): { trackIdx: number; clip: Clip; edge: "left" | "right" | "body" } | null => {
+  ): {
+    trackIdx: number;
+    clip: Clip;
+    edge: "left" | "right" | "transition" | "body";
+  } | null => {
     if (localY < RULER_HEIGHT) return null;
     const tIdx = Math.floor((localY - RULER_HEIGHT - 4) / (TRACK_HEIGHT + TRACK_GAP));
     if (tIdx < 0 || tIdx >= tracks.length) return null;
@@ -408,22 +619,61 @@ export function TimelineCanvas() {
         if (localX >= cx + cw - TRIM_HANDLE_PX) {
           return { trackIdx: tIdx, clip, edge: "right" };
         }
+        if (clip.transitionIn) {
+          const trW = Math.min(
+            cw * 0.5,
+            Math.max(12, (clip.transitionIn.durationUs / US_PER_SEC) * zoomPxPerSec)
+          );
+          if (localX <= cx + trW) {
+            return { trackIdx: tIdx, clip, edge: "transition" };
+          }
+        }
         return { trackIdx: tIdx, clip, edge: "body" };
       }
     }
     return null;
   };
 
+  const openMarkerEditor = (marker: TimelineMarker) => {
+    const mx = Math.max(12, Math.min(viewportSize.width - 230, usToX(marker.timeUs)));
+    setEditingMarker({
+      id: marker.id,
+      label: marker.label,
+      color: marker.color,
+      x: mx,
+    });
+  };
+
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button === 2) return; // Handled by onContextMenu
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    setEditingMarker(null);
     canvas.setPointerCapture(e.pointerId);
 
+    // 1. Check ruler markers first
+    const hitMarker = hitTestMarker(x, y);
+    if (hitMarker) {
+      selectMarker(hitMarker.id);
+      setPlayhead(hitMarker.timeUs);
+      dragRef.current = {
+        mode: "marker",
+        markerId: hitMarker.id,
+        origMarkerTimeUs: hitMarker.timeUs,
+        previewMarkerTimeUs: hitMarker.timeUs,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        snapLineUs: null,
+      };
+      return;
+    }
+
     if (y <= RULER_HEIGHT) {
+      selectMarker(null);
       setPlayhead(xToUs(x));
       dragRef.current = {
         mode: "scrub",
@@ -433,6 +683,29 @@ export function TimelineCanvas() {
       return;
     }
 
+    // 2. Check keyframe diamonds
+    const hitKf = hitTestKeyframe(x, y);
+    if (hitKf) {
+      const track = tracks[hitKf.trackIdx];
+      selectClip(hitKf.clip.id, track.id);
+      selectKeyframe({ clipId: hitKf.clip.id, timeOffsetUs: hitKf.offsetUs });
+      setPlayhead(hitKf.clip.timelineStartUs + hitKf.offsetUs);
+      if (track.locked) return;
+      dragRef.current = {
+        mode: "keyframe",
+        clipId: hitKf.clip.id,
+        origStartUs: hitKf.clip.timelineStartUs,
+        origDurationUs: hitKf.clip.durationUs,
+        origKfOffsetUs: hitKf.offsetUs,
+        previewKfOffsetUs: hitKf.offsetUs,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        snapLineUs: null,
+      };
+      return;
+    }
+
+    // 3. Check clips
     const hit = hitTestClip(x, y);
     if (!hit) {
       selectClip(null, null);
@@ -447,10 +720,19 @@ export function TimelineCanvas() {
 
     const track = tracks[hit.trackIdx];
     selectClip(hit.clip.id, track.id);
+    if (hit.edge === "transition") {
+      setInspectorTab("video");
+      showToast("可在右侧检视器调整转场类型、时长或移除", "info");
+    }
     if (track.locked) return;
 
     dragRef.current = {
-      mode: hit.edge === "left" ? "trim-left" : hit.edge === "right" ? "trim-right" : "move",
+      mode:
+        hit.edge === "left"
+          ? "trim-left"
+          : hit.edge === "right"
+            ? "trim-right"
+            : "move",
       clipId: hit.clip.id,
       origTrackIndex: hit.trackIdx,
       origStartUs: hit.clip.timelineStartUs,
@@ -465,6 +747,33 @@ export function TimelineCanvas() {
       previewTrackIndex: hit.trackIdx,
       snapLineUs: null,
     };
+  };
+
+  const onDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const hitMarker = hitTestMarker(x, y);
+    if (hitMarker) {
+      selectMarker(hitMarker.id);
+      openMarkerEditor(hitMarker);
+    }
+  };
+
+  const onContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const hitMarker = hitTestMarker(x, y);
+    if (hitMarker) {
+      e.preventDefault();
+      selectMarker(hitMarker.id);
+      openMarkerEditor(hitMarker);
+    }
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -483,11 +792,53 @@ export function TimelineCanvas() {
     const dxPx = e.clientX - drag.startClientX;
     const deltaUs = Math.round((dxPx / zoomPxPerSec) * US_PER_SEC);
 
-    if (drag.mode === "move" && drag.origStartUs !== undefined && drag.origTrackIndex !== undefined) {
+    if (drag.mode === "marker" && drag.origMarkerTimeUs !== undefined) {
+      const rawTime = Math.max(0, drag.origMarkerTimeUs + deltaUs);
+      const { snapped, guide } = applySnap(rawTime, undefined, drag.markerId);
+      drag.previewMarkerTimeUs = snapped;
+      drag.snapLineUs = guide;
+      setDragTick((v) => v + 1);
+      drawTimeline();
+      return;
+    }
+
+    if (
+      drag.mode === "keyframe" &&
+      drag.origKfOffsetUs !== undefined &&
+      drag.origStartUs !== undefined &&
+      drag.origDurationUs !== undefined
+    ) {
+      const rawOffset = Math.max(
+        0,
+        Math.min(drag.origDurationUs, drag.origKfOffsetUs + deltaUs)
+      );
+      const rawAbs = drag.origStartUs + rawOffset;
+      const { snapped, guide } = applySnap(rawAbs, drag.clipId);
+      const snappedOffset = Math.max(
+        0,
+        Math.min(drag.origDurationUs, snapped - drag.origStartUs)
+      );
+      drag.previewKfOffsetUs = snappedOffset;
+      drag.snapLineUs = guide;
+      setDragTick((v) => v + 1);
+      drawTimeline();
+      return;
+    }
+
+    if (
+      drag.mode === "move" &&
+      drag.origStartUs !== undefined &&
+      drag.origTrackIndex !== undefined
+    ) {
       const rawStart = Math.max(0, drag.origStartUs + deltaUs);
       const { snapped, guide } = applySnap(rawStart, drag.clipId);
-      const dyTracks = Math.round((e.clientY - drag.startClientY) / (TRACK_HEIGHT + TRACK_GAP));
-      const candidateTrack = Math.max(0, Math.min(tracks.length - 1, drag.origTrackIndex + dyTracks));
+      const dyTracks = Math.round(
+        (e.clientY - drag.startClientY) / (TRACK_HEIGHT + TRACK_GAP)
+      );
+      const candidateTrack = Math.max(
+        0,
+        Math.min(tracks.length - 1, drag.origTrackIndex + dyTracks)
+      );
       const origKind = tracks[drag.origTrackIndex]?.kind;
       const targetTrackIdx =
         tracks[candidateTrack]?.kind === origKind && !tracks[candidateTrack]?.locked
@@ -504,7 +855,10 @@ export function TimelineCanvas() {
       drag.origDurationUs !== undefined &&
       drag.origStartUs !== undefined
     ) {
-      const rawEnd = Math.max(drag.origStartUs + 100_000, drag.origStartUs + drag.origDurationUs + deltaUs);
+      const rawEnd = Math.max(
+        drag.origStartUs + 100_000,
+        drag.origStartUs + drag.origDurationUs + deltaUs
+      );
       const { snapped, guide } = applySnap(rawEnd, drag.clipId);
       drag.previewDurationUs = Math.max(100_000, snapped - drag.origStartUs);
       drag.snapLineUs = guide;
@@ -518,14 +872,20 @@ export function TimelineCanvas() {
     ) {
       const origEnd = drag.origStartUs + drag.origDurationUs;
       const maxStart = origEnd - 100_000;
-      const minStart = Math.max(0, drag.origStartUs - Math.round(drag.origSourceInUs / (drag.speed ?? 1)));
+      const minStart = Math.max(
+        0,
+        drag.origStartUs - Math.round(drag.origSourceInUs / (drag.speed ?? 1))
+      );
       const rawStart = Math.max(minStart, Math.min(maxStart, drag.origStartUs + deltaUs));
       const { snapped, guide } = applySnap(rawStart, drag.clipId);
       const clampedStart = Math.max(minStart, Math.min(maxStart, snapped));
       const shift = clampedStart - drag.origStartUs;
       drag.previewStartUs = clampedStart;
       drag.previewDurationUs = origEnd - clampedStart;
-      drag.previewSourceInUs = Math.max(0, drag.origSourceInUs + Math.round(shift * (drag.speed ?? 1)));
+      drag.previewSourceInUs = Math.max(
+        0,
+        drag.origSourceInUs + Math.round(shift * (drag.speed ?? 1))
+      );
       drag.snapLineUs = guide;
       setDragTick((v) => v + 1);
       drawTimeline();
@@ -535,14 +895,64 @@ export function TimelineCanvas() {
   const onPointerUp = () => {
     const drag = dragRef.current;
     dragRef.current = null;
-    if (!drag || drag.mode === "scrub" || !drag.clipId) {
+    if (!drag || drag.mode === "scrub") {
       drawTimeline();
       return;
     }
 
-    if (drag.mode === "move" && drag.previewStartUs !== undefined && drag.previewTrackIndex !== undefined) {
+    if (
+      drag.mode === "marker" &&
+      drag.markerId &&
+      drag.previewMarkerTimeUs !== undefined &&
+      drag.previewMarkerTimeUs !== drag.origMarkerTimeUs
+    ) {
+      void dispatchEdit({
+        type: "updateMarker",
+        markerId: drag.markerId,
+        timeUs: drag.previewMarkerTimeUs,
+      });
+      setPlayhead(drag.previewMarkerTimeUs);
+      drawTimeline();
+      return;
+    }
+
+    if (
+      drag.mode === "keyframe" &&
+      drag.clipId &&
+      drag.origKfOffsetUs !== undefined &&
+      drag.previewKfOffsetUs !== undefined &&
+      drag.origStartUs !== undefined &&
+      Math.abs(drag.previewKfOffsetUs - drag.origKfOffsetUs) >= 1_000
+    ) {
+      const newOffset = drag.previewKfOffsetUs;
+      void dispatchEdit({
+        type: "moveKeyframesAtTime",
+        clipId: drag.clipId,
+        fromOffsetUs: drag.origKfOffsetUs,
+        toOffsetUs: newOffset,
+      });
+      selectKeyframe({ clipId: drag.clipId, timeOffsetUs: newOffset });
+      setPlayhead(drag.origStartUs + newOffset);
+      drawTimeline();
+      return;
+    }
+
+    if (!drag.clipId) {
+      drawTimeline();
+      return;
+    }
+
+    if (
+      drag.mode === "move" &&
+      drag.previewStartUs !== undefined &&
+      drag.previewTrackIndex !== undefined
+    ) {
       const targetTrack = tracks[drag.previewTrackIndex];
-      if (targetTrack && (drag.previewStartUs !== drag.origStartUs || drag.previewTrackIndex !== drag.origTrackIndex)) {
+      if (
+        targetTrack &&
+        (drag.previewStartUs !== drag.origStartUs ||
+          drag.previewTrackIndex !== drag.origTrackIndex)
+      ) {
         void dispatchEdit({
           type: "moveClip",
           clipId: drag.clipId,
@@ -592,7 +1002,10 @@ export function TimelineCanvas() {
       project?.assets[selectedClip.assetId]?.hasAudio
   );
 
-  const toggleTrackFlag = (track: Track, key: "muted" | "solo" | "locked" | "visible") => {
+  const toggleTrackFlag = (
+    track: Track,
+    key: "muted" | "solo" | "locked" | "visible"
+  ) => {
     void dispatchEdit({
       type: "setTrackFlags",
       trackId: track.id,
@@ -602,6 +1015,40 @@ export function TimelineCanvas() {
 
   const addTrack = (kind: TrackKind) => {
     void dispatchEdit({ type: "addTrack", kind, name: null });
+  };
+
+  const commitTrackRename = (trackId: string) => {
+    const trimmed = editingTrackName.trim();
+    setEditingTrackId(null);
+    if (!trimmed) return;
+    void dispatchEdit({ type: "renameTrack", trackId, name: trimmed });
+  };
+
+  const handleRemoveTrack = (track: Track) => {
+    if (track.locked || tracks.length <= 1) return;
+    void dispatchEdit({ type: "removeTrack", trackId: track.id });
+    showToast(`已删除轨道「${track.name}」（可 ⌘Z 撤销）`, "info");
+  };
+
+  const saveMarkerEdit = () => {
+    if (!editingMarker) return;
+    void dispatchEdit({
+      type: "updateMarker",
+      markerId: editingMarker.id,
+      label: editingMarker.label,
+      color: editingMarker.color,
+    });
+    setEditingMarker(null);
+  };
+
+  const removeEditingMarker = () => {
+    if (!editingMarker) return;
+    void dispatchEdit({
+      type: "removeMarker",
+      markerId: editingMarker.id,
+    });
+    selectMarker(null);
+    setEditingMarker(null);
   };
 
   return (
@@ -638,13 +1085,22 @@ export function TimelineCanvas() {
           </button>
 
           <button
-            disabled={!selectedClipId}
+            disabled={!selectedClipId && !selectedKeyframe && !selectedMarkerId}
             onClick={() => void deleteSelected(false)}
             className="flex items-center gap-1 px-2 py-1 rounded text-xs text-studio-muted hover:text-rose-400 hover:bg-studio-elevated disabled:opacity-30 transition"
-            title="删除选中片段 (Delete)"
+            title="删除选中的片段 / 关键帧 / 标记点 (Delete)"
           >
             <Trash2 className="w-3.5 h-3.5" />
             删除
+          </button>
+
+          <button
+            onClick={() => void addMarkerAtPlayhead()}
+            className="flex items-center gap-1 px-2 py-1 rounded text-xs text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition"
+            title="在播放头位置添加时间轴标记点 (M)"
+          >
+            <Flag className="w-3.5 h-3.5" />
+            打标
           </button>
 
           <button
@@ -727,9 +1183,12 @@ export function TimelineCanvas() {
       {/* Track Headers + High-DPI Canvas Area */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Track Headers */}
-        <div className="w-[180px] shrink-0 bg-studio-panel border-r border-studio-border flex flex-col overflow-y-auto">
-          <div className="h-[28px] shrink-0 border-b border-studio-border px-3 flex items-center text-[10px] font-mono text-studio-muted">
-            总长 {formatTimecode(durationUs, fps)}
+        <div className="w-[204px] shrink-0 bg-studio-panel border-r border-studio-border flex flex-col overflow-y-auto">
+          <div className="h-[28px] shrink-0 border-b border-studio-border px-3 flex items-center justify-between text-[10px] font-mono text-studio-muted">
+            <span>总长 {formatTimecode(durationUs, fps)}</span>
+            {markers.length > 0 && (
+              <span className="text-amber-400">{markers.length} 标记</span>
+            )}
           </div>
           <div className="flex flex-col pt-1 gap-[6px]">
             {tracks.map((track) => {
@@ -741,50 +1200,112 @@ export function TimelineCanvas() {
                   : track.kind === "text"
                     ? "bg-amber-400"
                     : "bg-sky-400";
+              const isRenaming = editingTrackId === track.id;
+
               return (
                 <div
                   key={track.id}
                   style={{ height: TRACK_HEIGHT }}
-                  className="px-2.5 flex items-center justify-between bg-[#12151D] border-y border-studio-border/40 relative"
+                  className="px-2 flex items-center justify-between bg-[#12151D] border-y border-studio-border/40 relative gap-1"
                 >
                   <span className={`absolute left-0 top-1 bottom-1 w-1 rounded-r ${stripe}`} />
-                  <div className="flex items-center gap-1.5 min-w-0 pl-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0 pl-1.5 flex-1">
                     <TrackIcon className="w-3.5 h-3.5 text-studio-muted shrink-0" />
-                    <span className="text-[11px] font-medium text-studio-text truncate">
-                      {track.name}
-                    </span>
+                    {isRenaming ? (
+                      <input
+                        autoFocus
+                        value={editingTrackName}
+                        onChange={(e) => setEditingTrackName(e.target.value)}
+                        onBlur={() => commitTrackRename(track.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") commitTrackRename(track.id);
+                          if (e.key === "Escape") setEditingTrackId(null);
+                        }}
+                        className="w-full px-1 py-0.5 text-[11px] bg-studio-elevated border border-[#00D1FF] rounded text-studio-text focus:outline-none"
+                      />
+                    ) : (
+                      <span
+                        onDoubleClick={() => {
+                          setEditingTrackId(track.id);
+                          setEditingTrackName(track.name);
+                        }}
+                        className="text-[11px] font-medium text-studio-text truncate cursor-text"
+                        title="双击重命名轨道"
+                      >
+                        {track.name}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-0.5 shrink-0">
                     {(track.kind === "video" || track.kind === "text") && (
                       <button
                         onClick={() => toggleTrackFlag(track, "visible")}
                         className={`p-1 rounded ${
-                          track.visible ? "text-studio-muted hover:text-studio-text" : "text-rose-400"
+                          track.visible
+                            ? "text-studio-muted hover:text-studio-text"
+                            : "text-rose-400"
                         }`}
                         title="显示 / 隐藏轨道"
                       >
-                        {track.visible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                        {track.visible ? (
+                          <Eye className="w-3 h-3" />
+                        ) : (
+                          <EyeOff className="w-3 h-3" />
+                        )}
                       </button>
                     )}
                     {(track.kind === "audio" || track.kind === "video") && (
-                      <button
-                        onClick={() => toggleTrackFlag(track, "muted")}
-                        className={`p-1 rounded ${
-                          track.muted ? "text-rose-400" : "text-studio-muted hover:text-studio-text"
-                        }`}
-                        title="静音轨道"
-                      >
-                        {track.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
-                      </button>
+                      <>
+                        <button
+                          onClick={() => toggleTrackFlag(track, "muted")}
+                          className={`p-1 rounded ${
+                            track.muted
+                              ? "text-rose-400"
+                              : "text-studio-muted hover:text-studio-text"
+                          }`}
+                          title="静音轨道 (Mute)"
+                        >
+                          {track.muted ? (
+                            <VolumeX className="w-3 h-3" />
+                          ) : (
+                            <Volume2 className="w-3 h-3" />
+                          )}
+                        </button>
+                        <button
+                          onClick={() => toggleTrackFlag(track, "solo")}
+                          className={`w-4 h-4 rounded text-[9px] font-bold flex items-center justify-center transition ${
+                            track.solo
+                              ? "bg-amber-400 text-[#0B0D12]"
+                              : "text-studio-muted hover:text-amber-300 hover:bg-studio-elevated"
+                          }`}
+                          title="独奏轨道 (Solo)"
+                        >
+                          S
+                        </button>
+                      </>
                     )}
                     <button
                       onClick={() => toggleTrackFlag(track, "locked")}
                       className={`p-1 rounded ${
-                        track.locked ? "text-amber-400" : "text-studio-muted hover:text-studio-text"
+                        track.locked
+                          ? "text-amber-400"
+                          : "text-studio-muted hover:text-studio-text"
                       }`}
                       title="锁定 / 解锁轨道"
                     >
-                      {track.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                      {track.locked ? (
+                        <Lock className="w-3 h-3" />
+                      ) : (
+                        <Unlock className="w-3 h-3" />
+                      )}
+                    </button>
+                    <button
+                      disabled={track.locked || tracks.length <= 1}
+                      onClick={() => handleRemoveTrack(track)}
+                      className="p-1 rounded text-studio-muted hover:text-rose-400 disabled:opacity-20 transition"
+                      title="删除轨道"
+                    >
+                      <Trash2 className="w-3 h-3" />
                     </button>
                   </div>
                 </div>
@@ -804,6 +1325,8 @@ export function TimelineCanvas() {
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
+            onDoubleClick={onDoubleClick}
+            onContextMenu={onContextMenu}
             className="block w-full cursor-pointer"
             style={{
               height: Math.max(
@@ -812,6 +1335,69 @@ export function TimelineCanvas() {
               ),
             }}
           />
+
+          {/* Floating Marker Editor Popover */}
+          {editingMarker && (
+            <div
+              style={{ left: editingMarker.x, top: RULER_HEIGHT + 6 }}
+              className="absolute z-30 w-56 p-3 rounded-lg bg-studio-panel/95 border border-studio-border shadow-2xl backdrop-blur-md flex flex-col gap-2.5"
+            >
+              <div className="flex items-center justify-between text-[11px] font-semibold text-studio-text">
+                <span className="flex items-center gap-1">
+                  <Flag className="w-3 h-3 text-amber-400" />
+                  编辑标记点
+                </span>
+                <button
+                  onClick={() => setEditingMarker(null)}
+                  className="text-studio-muted hover:text-studio-text"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <input
+                autoFocus
+                value={editingMarker.label}
+                onChange={(e) =>
+                  setEditingMarker({ ...editingMarker, label: e.target.value })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveMarkerEdit();
+                  if (e.key === "Escape") setEditingMarker(null);
+                }}
+                placeholder="标记备注（如：副歌/转场）"
+                className="w-full px-2 py-1 rounded bg-studio-elevated border border-studio-border text-xs text-studio-text focus:outline-none focus:border-[#00D1FF]"
+              />
+              <div className="flex items-center gap-1.5">
+                {MARKER_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    onClick={() => setEditingMarker({ ...editingMarker, color: c })}
+                    style={{ backgroundColor: c }}
+                    className={`w-5 h-5 rounded-full transition ${
+                      editingMarker.color === c
+                        ? "ring-2 ring-white scale-110"
+                        : "opacity-75 hover:opacity-100"
+                    }`}
+                  />
+                ))}
+              </div>
+              <div className="flex items-center justify-between pt-1">
+                <button
+                  onClick={removeEditingMarker}
+                  className="text-[11px] text-rose-400 hover:underline flex items-center gap-1"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  删除
+                </button>
+                <button
+                  onClick={saveMarkerEdit}
+                  className="px-2.5 py-1 rounded text-[11px] font-medium bg-[#00D1FF] text-[#081018] hover:bg-[#33DBFF] transition"
+                >
+                  保存
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </section>

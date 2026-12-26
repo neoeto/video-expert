@@ -14,7 +14,7 @@ use ve_export::{
 use ve_media::{
     AudioExportFormat, AudioExtractOptions, WaveformData, extract_audio_file, probe_media,
 };
-use ve_render::GpuCompositor;
+use ve_render::{GpuCompositor, load_lut_from_spec};
 
 use crate::state::AppState;
 
@@ -96,14 +96,21 @@ pub fn import_media_files(
 pub fn dispatch_edit(
     state: State<'_, AppState>,
     command: EditCommand,
+    coalesce_key: Option<String>,
 ) -> Result<ProjectSnapshot, String> {
     let mut proj = state.project.lock();
     let mut hist = state.history.lock();
-    hist.execute(&mut proj, command)
+    hist.execute_with_coalesce(&mut proj, command, coalesce_key.as_deref())
         .map_err(|e| e.to_string())?;
     drop(hist);
     drop(proj);
     Ok(make_snapshot(&state))
+}
+
+#[tauri::command]
+pub fn validate_lut_file(path: String) -> Result<u32, String> {
+    let lut = load_lut_from_spec(&path)?;
+    Ok(lut.size)
 }
 
 #[tauri::command]

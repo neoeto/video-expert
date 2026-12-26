@@ -46,8 +46,18 @@ export const api = {
     return invoke<ProjectSnapshot>("import_media_files", { paths });
   },
 
-  async dispatchEdit(command: EditCommand): Promise<ProjectSnapshot> {
-    return invoke<ProjectSnapshot>("dispatch_edit", { command });
+  async dispatchEdit(
+    command: EditCommand,
+    coalesceKey?: string | null
+  ): Promise<ProjectSnapshot> {
+    return invoke<ProjectSnapshot>("dispatch_edit", {
+      command,
+      coalesceKey: coalesceKey ?? null,
+    });
+  },
+
+  async validateLutFile(path: string): Promise<number> {
+    return invoke<number>("validate_lut_file", { path });
   },
 
   async undo(): Promise<ProjectSnapshot> {
@@ -190,5 +200,14 @@ export const api = {
       defaultPath,
       filters: [{ name: filterName, extensions: [ext] }],
     });
+  },
+
+  async pickLutFile(): Promise<string | null> {
+    const selected = await open({
+      multiple: false,
+      title: "导入 3D LUT (.cube) 调色文件",
+      filters: [{ name: "3D LUT (.cube)", extensions: ["cube"] }],
+    });
+    return typeof selected === "string" ? selected : null;
   },
 };

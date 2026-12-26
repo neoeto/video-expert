@@ -16,6 +16,18 @@ interface ToastMessage {
   kind: "info" | "success" | "error";
 }
 
+export type InspectorTab = "video" | "color" | "audio" | "speed" | "text";
+
+export interface SelectedKeyframe {
+  clipId: string;
+  timeOffsetUs: TimeUs;
+}
+
+export interface DispatchEditOptions {
+  quiet?: boolean;
+  coalesceKey?: string | null;
+}
+
 interface EditorState {
   project: Project | null;
   canUndo: boolean;
@@ -26,6 +38,9 @@ interface EditorState {
   playbackOpId: number;
   selectedClipId: string | null;
   selectedTrackId: string | null;
+  selectedKeyframe: SelectedKeyframe | null;
+  selectedMarkerId: string | null;
+  inspectorTab: InspectorTab;
   zoomPxPerSec: number;
   snapEnabled: boolean;
   renderRevision: number;
@@ -48,15 +63,23 @@ interface EditorState {
   openProjectDialog: () => Promise<void>;
   saveProjectDialog: () => Promise<void>;
   importMediaDialog: () => Promise<void>;
-  dispatchEdit: (cmd: EditCommand, quiet?: boolean) => Promise<boolean>;
+  dispatchEdit: (
+    cmd: EditCommand,
+    opts?: boolean | DispatchEditOptions
+  ) => Promise<boolean>;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
   detachAudio: (clipId: string) => Promise<void>;
   splitAtPlayhead: () => Promise<void>;
   deleteSelected: (ripple?: boolean) => Promise<void>;
+  addMarkerAtPlayhead: (label?: string, color?: string) => Promise<void>;
   addAssetToTimeline: (assetId: string, startUs?: TimeUs) => Promise<void>;
   addTextClipAtPlayhead: (preset?: Partial<TextContent>) => Promise<void>;
   selectClip: (clipId: string | null, trackId?: string | null) => void;
+  selectKeyframe: (kf: SelectedKeyframe | null) => void;
+  selectMarker: (markerId: string | null) => void;
+  setInspectorTab: (tab: InspectorTab) => void;
+  deleteSelectedKeyframe: () => Promise<void>;
   setPlayhead: (timeUs: TimeUs) => void;
   setPlaying: (playing: boolean) => void;
   togglePlay: () => Promise<void>;
@@ -148,6 +171,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   playbackOpId: 0,
   selectedClipId: null,
   selectedTrackId: null,
+  selectedKeyframe: null,
+  selectedMarkerId: null,
+  inspectorTab: "video",
   zoomPxPerSec: 90,
   snapEnabled: true,
   renderRevision: 0,
@@ -269,10 +295,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
   },
 
-  async dispatchEdit(cmd, quiet = false) {
+  async dispatchEdit(cmd, opts = false) {
     if (!isTauriRuntime()) return false;
+    const quiet = typeof opts === "boolean" ? opts : Boolean(opts?.quiet);
+    const coalesceKey = typeof opts === "boolean" ? null : (opts?.coalesceKey ?? null);
     try {
-      const snap = await api.dispatchEdit(cmd);
+      const snap = await api.dispatchEdit(cmd, coalesceKey);
       get().applySnapshot(snap);
       return true;
     } catch (e) {
@@ -350,11 +378,68 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   async deleteSelected(ripple = false) {
+    const selectedKf = get().selectedKeyframe;
+    if (selectedKf) {
+      await get().deleteSelectedKeyframe();
+      return;
+    }
+    const selectedMarkerId = get().selectedMarkerId;
+    if (selectedMarkerId) {
+      const ok = await get().dispatchEdit({
+        type: "removeMarker",
+        markerId: selectedMarkerId,
+      });
+      if (ok) {
+        set({ selectedMarkerId: null });
+        get().showToast("已删除标记点", "info");
+      }
+      return;
+    }
     const clipId = get().selectedClipId;
     if (!clipId) return;
     const ok = await get().dispatchEdit({ type: "deleteClip", clipId, ripple });
     if (ok) {
-      set({ selectedClipId: null });
+      set({ selectedClipId: null, selectedKeyframe: null });
+    }
+  },
+
+  async addMarkerAtPlayhead(label, color = "#F59E0B") {
+    const { project, playheadUs } = get();
+    const count = (project?.timeline.markers.length ?? 0) + 1;
+    const ok = await get().dispatchEdit({
+      type: "addMarker",
+      timeUs: Math.max(0, Math.round(playheadUs)),
+      label: label?.trim() || `标记 ${count}`,
+      color,
+    });
+    if (ok) {
+      get().showToast("已在播放头添加标记点 (M)", "success");
+    }
+  },
+
+  selectKeyframe(kf) {
+    set({ selectedKeyframe: kf, selectedMarkerId: null });
+  },
+
+  selectMarker(markerId) {
+    set({ selectedMarkerId: markerId, selectedKeyframe: null });
+  },
+
+  setInspectorTab(tab) {
+    set({ inspectorTab: tab });
+  },
+
+  async deleteSelectedKeyframe() {
+    const kf = get().selectedKeyframe;
+    if (!kf) return;
+    const ok = await get().dispatchEdit({
+      type: "removeKeyframesAtTime",
+      clipId: kf.clipId,
+      timeOffsetUs: kf.timeOffsetUs,
+    });
+    if (ok) {
+      set({ selectedKeyframe: null });
+      get().showToast("已删除关键帧", "info");
     }
   },
 
@@ -395,7 +480,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   selectClip(clipId, trackId = null) {
-    set({ selectedClipId: clipId, selectedTrackId: trackId });
+    set({
+      selectedClipId: clipId,
+      selectedTrackId: trackId,
+      selectedKeyframe: null,
+      selectedMarkerId: null,
+    });
   },
 
   setPlayhead(timeUs) {

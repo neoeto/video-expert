@@ -233,6 +233,7 @@ export interface ExportProgress {
 export type EditCommand =
   | { type: "addTrack"; kind: TrackKind; name?: string | null }
   | { type: "removeTrack"; trackId: string }
+  | { type: "renameTrack"; trackId: string; name: string }
   | {
       type: "setTrackFlags";
       trackId: string;
@@ -294,4 +295,31 @@ export type EditCommand =
       property: string;
       timeOffsetUs: TimeUs;
     }
+  | {
+      type: "moveKeyframesAtTime";
+      clipId: string;
+      fromOffsetUs: TimeUs;
+      toOffsetUs: TimeUs;
+    }
+  | {
+      type: "removeKeyframesAtTime";
+      clipId: string;
+      timeOffsetUs: TimeUs;
+    }
+  | {
+      type: "addMarker";
+      timeUs: TimeUs;
+      label: string;
+      color: string;
+    }
+  | {
+      type: "updateMarker";
+      markerId: string;
+      timeUs?: TimeUs | null;
+      label?: string | null;
+      color?: string | null;
+    }
+  | { type: "removeMarker"; markerId: string }
+  | { type: "unlinkClip"; clipId: string }
+  | { type: "linkClips"; clipAId: string; clipBId: string }
   | { type: "updateProjectSettings"; settings: ProjectSettings };

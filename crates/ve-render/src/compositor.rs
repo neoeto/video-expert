@@ -1,11 +1,14 @@
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
-use tracing::info;
+use tracing::{info, warn};
 use ve_core::{
     BlendMode, ColorGrading, MaskConfig, MaskShape, RenderLayer, RenderPlan, Transform2D,
     TransitionKind,
 };
 use wgpu::util::DeviceExt;
 
+use crate::lut::{Lut3D, identity_lut, load_lut_from_spec};
 use crate::text::TextRenderer;
 use crate::types::{FrameProvider, RenderError, RenderResult, RgbaFrame};
 
@@ -19,6 +22,7 @@ struct CompositeUniforms {
     color_b: [f32; 4],
     mask_a: [f32; 4],
     mask_b: [f32; 4],
+    lut_params: [f32; 4],
     flags: [u32; 4],
 }
 
@@ -44,6 +48,8 @@ pub struct GpuCompositor {
     ping_b: Option<wgpu::Texture>,
     temp_out: Option<wgpu::Texture>,
     temp_in: Option<wgpu::Texture>,
+    identity_lut_tex: wgpu::Texture,
+    lut_cache: HashMap<String, Option<(wgpu::Texture, u32)>>,
     text_renderer: TextRenderer,
 }
 
@@ -81,52 +87,99 @@ impl GpuCompositor {
 
         let tex_format = wgpu::TextureFormat::Rgba8Unorm;
 
-        let make_bgl = |label: &str| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
+        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("composite-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
                     },
-                ],
-            })
-        };
+                    count: None,
+                },
+            ],
+        });
 
-        let composite_bgl = make_bgl("composite-bgl");
-        let transition_bgl = make_bgl("transition-bgl");
+        let transition_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("transition-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
 
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("composite-wgsl"),
@@ -188,6 +241,8 @@ impl GpuCompositor {
             ..Default::default()
         });
 
+        let identity_lut_tex = upload_lut_texture(&device, &queue, &identity_lut());
+
         Ok(Self {
             device,
             queue,
@@ -201,8 +256,61 @@ impl GpuCompositor {
             ping_b: None,
             temp_out: None,
             temp_in: None,
+            identity_lut_tex,
+            lut_cache: HashMap::new(),
             text_renderer: TextRenderer::new(),
         })
+    }
+
+    fn preload_luts(&mut self, plan: &RenderPlan) {
+        let mut specs: Vec<String> = Vec::new();
+        for layer in &plan.layers {
+            match layer {
+                RenderLayer::Video(v) => {
+                    if let Some(p) = &v.color.lut_path {
+                        if !p.trim().is_empty() {
+                            specs.push(p.clone());
+                        }
+                    }
+                }
+                RenderLayer::Transition(tr) => {
+                    for v in [&tr.outgoing, &tr.incoming] {
+                        if let Some(p) = &v.color.lut_path {
+                            if !p.trim().is_empty() {
+                                specs.push(p.clone());
+                            }
+                        }
+                    }
+                }
+                RenderLayer::Text(_) => {}
+            }
+        }
+        for spec in specs {
+            if self.lut_cache.contains_key(&spec) {
+                continue;
+            }
+            match load_lut_from_spec(&spec) {
+                Ok(lut) => {
+                    let tex = upload_lut_texture(&self.device, &self.queue, &lut);
+                    self.lut_cache.insert(spec, Some((tex, lut.size)));
+                }
+                Err(err) => {
+                    warn!(lut = %spec, error = %err, "Failed to load 3D LUT");
+                    self.lut_cache.insert(spec, None);
+                }
+            }
+        }
+    }
+
+    fn resolve_lut(&self, lut_path: Option<&str>) -> (&wgpu::Texture, u32, bool) {
+        if let Some(spec) = lut_path {
+            if !spec.trim().is_empty() {
+                if let Some(Some((tex, size))) = self.lut_cache.get(spec) {
+                    return (tex, *size, true);
+                }
+            }
+        }
+        (&self.identity_lut_tex, 2, false)
     }
 
     fn ensure_targets(&mut self, width: u32, height: u32) {
@@ -308,6 +416,12 @@ impl GpuCompositor {
             None => (0u32, [0.5, 0.5, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
         };
 
+        let (lut_tex, lut_size, lut_enabled) = self.resolve_lut(color.lut_path.as_deref());
+        let lut_view = lut_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            ..Default::default()
+        });
+
         let uniforms = CompositeUniforms {
             size_info: [out_w as f32, out_h as f32, src_w as f32, src_h as f32],
             transform_a: [
@@ -336,7 +450,18 @@ impl GpuCompositor {
             ],
             mask_a,
             mask_b,
-            flags: [blend_mode as u32, mask_shape, 0, 0],
+            lut_params: [
+                lut_size as f32,
+                color.lut_intensity.clamp(0.0, 1.0),
+                0.0,
+                0.0,
+            ],
+            flags: [
+                blend_mode as u32,
+                mask_shape,
+                if lut_enabled { 1u32 } else { 0u32 },
+                0,
+            ],
         };
 
         let ubuf = self
@@ -366,6 +491,10 @@ impl GpuCompositor {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&lut_view),
                 },
             ],
         });
@@ -464,6 +593,7 @@ impl GpuCompositor {
             return Err(RenderError::InvalidDimensions(out_width, out_height));
         }
         self.ensure_targets(out_width, out_height);
+        self.preload_luts(plan);
 
         let mut encoder = self
             .device
@@ -710,6 +840,44 @@ impl GpuCompositor {
     }
 }
 
+fn upload_lut_texture(device: &wgpu::Device, queue: &wgpu::Queue, lut: &Lut3D) -> wgpu::Texture {
+    let size = lut.size.max(2);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lut-3d-tex"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &lut.rgba8,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size * 4),
+            rows_per_image: Some(size),
+        },
+        wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+    );
+    tex
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -798,5 +966,41 @@ mod tests {
         assert!((r as i32 - 130).abs() < 15, "unexpected r={r}");
         assert!((g as i32 - 60).abs() < 15, "unexpected g={g}");
         assert!((b as i32 - 140).abs() < 15, "unexpected b={b}");
+    }
+
+    #[test]
+    fn gpu_compositor_applies_3d_lut_and_sharpen() {
+        let mut compositor = GpuCompositor::new().expect("wgpu Metal/GPU compositor init");
+        let plan = RenderPlan {
+            time_us: 0,
+            width: 160,
+            height: 90,
+            background_rgba: [0.0, 0.0, 0.0, 1.0],
+            layers: vec![RenderLayer::Video(VideoLayerPlan {
+                clip_id: "c1".into(),
+                asset_id: "red".into(),
+                source_time_us: 0,
+                is_image: false,
+                transform: Transform2D::default(),
+                color: ColorGrading {
+                    sharpen: 0.6,
+                    lut_path: Some("builtin://noir-cinema".into()),
+                    lut_intensity: 1.0,
+                    ..Default::default()
+                },
+                blend_mode: BlendMode::Normal,
+                mask: None,
+            })],
+            audio_layers: vec![],
+        };
+
+        let frame = compositor
+            .render_plan(&plan, &SolidProvider, 160, 90)
+            .expect("render LUT frame");
+        // Noir cinema LUT converts red (220, 40, 40) to monochrome where R == G == B
+        let r = frame.data[0] as i32;
+        let g = frame.data[1] as i32;
+        let b = frame.data[2] as i32;
+        assert!((r - g).abs() <= 3 && (g - b).abs() <= 3, "expected grayscale, got ({r},{g},{b})");
     }
 }

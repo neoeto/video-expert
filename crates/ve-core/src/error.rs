@@ -11,6 +11,9 @@ pub enum CoreError {
     #[error("asset not found: {0}")]
     AssetNotFound(String),
 
+    #[error("marker not found: {0}")]
+    MarkerNotFound(String),
+
     #[error("track is locked: {0}")]
     TrackLocked(String),
 

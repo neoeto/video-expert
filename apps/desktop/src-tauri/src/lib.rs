@@ -22,6 +22,7 @@ pub fn run() {
             commands::open_project,
             commands::import_media_files,
             commands::dispatch_edit,
+            commands::validate_lut_file,
             commands::undo_edit,
             commands::redo_edit,
             commands::detach_audio,

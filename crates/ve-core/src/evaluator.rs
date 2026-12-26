@@ -126,6 +126,26 @@ fn evaluate_transform(clip: &Clip, local_time_us: TimeUs) -> Transform2D {
     t
 }
 
+fn evaluate_color(clip: &Clip, local_time_us: TimeUs) -> ColorGrading {
+    let mut c = clip.color.clone();
+    let eval = |prop: &str, base: f32| -> f32 {
+        clip.keyframes
+            .get(prop)
+            .map(|kfs| interpolate_keyframes(kfs, local_time_us, base as f64) as f32)
+            .unwrap_or(base)
+    };
+    c.exposure = eval("color.exposure", c.exposure).clamp(-2.0, 2.0);
+    c.brightness = eval("color.brightness", c.brightness).clamp(-1.0, 1.0);
+    c.contrast = eval("color.contrast", c.contrast).clamp(-1.0, 1.0);
+    c.saturation = eval("color.saturation", c.saturation).clamp(-1.0, 1.0);
+    c.temperature = eval("color.temperature", c.temperature).clamp(-1.0, 1.0);
+    c.tint = eval("color.tint", c.tint).clamp(-1.0, 1.0);
+    c.vignette = eval("color.vignette", c.vignette).clamp(0.0, 1.0);
+    c.sharpen = eval("color.sharpen", c.sharpen).clamp(0.0, 1.0);
+    c.lut_intensity = eval("color.lutIntensity", c.lut_intensity).clamp(0.0, 1.0);
+    c
+}
+
 fn build_video_layer(clip: &Clip, time_us: TimeUs) -> Option<VideoLayerPlan> {
     let asset_id = clip.asset_id.clone()?;
     let local_us = (time_us - clip.timeline_start_us).max(0);
@@ -135,7 +155,7 @@ fn build_video_layer(clip: &Clip, time_us: TimeUs) -> Option<VideoLayerPlan> {
         source_time_us: clip.source_time_at(time_us),
         is_image: clip.kind == ClipKind::Image,
         transform: evaluate_transform(clip, local_us),
-        color: clip.color.clone(),
+        color: evaluate_color(clip, local_us),
         blend_mode: clip.blend_mode,
         mask: clip.mask,
     })
@@ -162,7 +182,7 @@ pub fn evaluate_audio_mix(project: &Project, time_us: TimeUs) -> Vec<AudioLayerP
                 ClipKind::Video => !clip.audio_detached,
                 ClipKind::Image | ClipKind::Text => false,
             };
-            if !has_playable_audio || clip.audio.muted || clip.audio.volume <= 0.0001 {
+            if !has_playable_audio || clip.audio.muted {
                 continue;
             }
             let Some(asset_id) = clip.asset_id.as_ref() else {
@@ -176,6 +196,15 @@ pub fn evaluate_audio_mix(project: &Project, time_us: TimeUs) -> Vec<AudioLayerP
 
             let local_us = (time_us - clip.timeline_start_us).max(0);
             let remaining_us = (clip.timeline_end_us() - time_us).max(0);
+            let animated_volume = clip
+                .keyframes
+                .get("audio.volume")
+                .map(|kfs| interpolate_keyframes(kfs, local_us, clip.audio.volume as f64) as f32)
+                .unwrap_or(clip.audio.volume)
+                .clamp(0.0, 4.0);
+            if animated_volume <= 0.0001 {
+                continue;
+            }
 
             let mut env = 1.0_f32;
             if clip.audio.fade_in_us > 0 && local_us < clip.audio.fade_in_us {
@@ -185,7 +214,7 @@ pub fn evaluate_audio_mix(project: &Project, time_us: TimeUs) -> Vec<AudioLayerP
                 env *= (remaining_us as f32 / clip.audio.fade_out_us as f32).clamp(0.0, 1.0);
             }
 
-            let gain = (clip.audio.volume * env).clamp(0.0, 4.0);
+            let gain = (animated_volume * env).clamp(0.0, 4.0);
             if gain <= 0.0001 {
                 continue;
             }
@@ -555,6 +584,106 @@ mod tests {
                 assert!((tr.incoming.transform.opacity - 0.25).abs() < 1e-4);
             }
             _ => panic!("expected Transition layer"),
+        }
+    }
+
+    #[test]
+    fn evaluates_color_and_audio_volume_keyframes_and_moves_them() {
+        let mut project = Project::new("ColorAudioKeyframes");
+        let mut history = CommandHistory::default();
+
+        history
+            .execute(
+                &mut project,
+                EditCommand::ImportAsset {
+                    asset: sample_video_asset(),
+                },
+            )
+            .unwrap();
+        let clip_id = history
+            .execute(
+                &mut project,
+                EditCommand::AddClipFromAsset {
+                    asset_id: "asset-v1".into(),
+                    track_id: None,
+                    timeline_start_us: 0,
+                },
+            )
+            .unwrap()
+            .created_clip_ids[0]
+            .clone();
+
+        // Keyframe exposure 0.0 -> 1.0 and audio volume 0.2 -> 1.0 over 2s
+        for (prop, v0, v1) in [("color.exposure", 0.0, 1.0), ("audio.volume", 0.2, 1.0)] {
+            history
+                .execute(
+                    &mut project,
+                    EditCommand::UpsertKeyframe {
+                        clip_id: clip_id.clone(),
+                        property: prop.into(),
+                        keyframe: Keyframe {
+                            time_offset_us: 0,
+                            value: v0,
+                            easing: EasingKind::Linear,
+                        },
+                    },
+                )
+                .unwrap();
+            history
+                .execute(
+                    &mut project,
+                    EditCommand::UpsertKeyframe {
+                        clip_id: clip_id.clone(),
+                        property: prop.into(),
+                        keyframe: Keyframe {
+                            time_offset_us: 2_000_000,
+                            value: v1,
+                            easing: EasingKind::Linear,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+
+        let plan = evaluate_timeline(&project, 1_000_000);
+        match &plan.layers[0] {
+            RenderLayer::Video(v) => assert!((v.color.exposure - 0.5).abs() < 1e-4),
+            _ => panic!("expected Video layer"),
+        }
+        assert_eq!(plan.audio_layers.len(), 1);
+        assert!((plan.audio_layers[0].gain - 0.6).abs() < 1e-4);
+
+        // Move both keyframes at 2s -> 4s atomically
+        history
+            .execute(
+                &mut project,
+                EditCommand::MoveKeyframesAtTime {
+                    clip_id: clip_id.clone(),
+                    from_offset_us: 2_000_000,
+                    to_offset_us: 4_000_000,
+                },
+            )
+            .unwrap();
+        let plan_after_move = evaluate_timeline(&project, 1_000_000);
+        match &plan_after_move.layers[0] {
+            RenderLayer::Video(v) => assert!((v.color.exposure - 0.25).abs() < 1e-4),
+            _ => panic!("expected Video layer"),
+        }
+
+        // Remove keyframes at 4s atomically
+        history
+            .execute(
+                &mut project,
+                EditCommand::RemoveKeyframesAtTime {
+                    clip_id,
+                    time_offset_us: 4_000_000,
+                },
+            )
+            .unwrap();
+        let plan_after_rm = evaluate_timeline(&project, 1_000_000);
+        match &plan_after_rm.layers[0] {
+            RenderLayer::Video(v) => assert!((v.color.exposure - 0.0).abs() < 1e-4),
+            _ => panic!("expected Video layer"),
         }
     }
 }

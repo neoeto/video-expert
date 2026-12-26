@@ -26,13 +26,15 @@ struct CompositeUniforms {
     color_b: vec4<f32>,      // temperature, tint, vignette, sharpen
     mask_a: vec4<f32>,       // cx, cy, w, h
     mask_b: vec4<f32>,       // rot_rad, feather, inverted, 0.0
-    flags: vec4<u32>,        // blend_mode, mask_shape, 0, 0
+    lut_params: vec4<f32>,   // lut_size, lut_intensity, 0.0, 0.0
+    flags: vec4<u32>,        // blend_mode, mask_shape, lut_enabled, 0
 };
 
 @group(0) @binding(0) var bg_tex: texture_2d<f32>;
 @group(0) @binding(1) var fg_tex: texture_2d<f32>;
 @group(0) @binding(2) var tex_sampler: sampler;
 @group(0) @binding(3) var<uniform> u: CompositeUniforms;
+@group(0) @binding(4) var lut_tex: texture_3d<f32>;
 
 fn apply_color_grading(rgb_in: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     var rgb = rgb_in;
@@ -158,13 +160,41 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         (unrot.y / (fit_h * sy)) + 0.5,
     );
 
-    if (src_uv.x < 0.0 || src_uv.x > 1.0 || src_uv.y < 0.0 || src_uv.y > 1.0) {
+    let in_bounds = src_uv.x >= 0.0 && src_uv.x <= 1.0 && src_uv.y >= 0.0 && src_uv.y <= 1.0;
+    let clamped_uv = clamp(src_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+
+    // Sample source and 4-neighbor unsharp mask taps in uniform control flow
+    let fg_raw = textureSample(fg_tex, tex_sampler, clamped_uv);
+    let texel = vec2<f32>(1.0 / src_w, 1.0 / src_h);
+    let n_left = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(-texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let n_right = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(texel.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let n_up = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(0.0, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let n_down = textureSample(fg_tex, tex_sampler, clamp(clamped_uv + vec2<f32>(0.0, texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+
+    var fg_rgb = fg_raw.rgb;
+    if (u.color_b.w > 0.001) {
+        let blur = (n_left + n_right + n_up + n_down) * 0.25;
+        let detail = fg_rgb - blur;
+        fg_rgb = clamp(fg_rgb + detail * (u.color_b.w * 2.2), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    var graded = apply_color_grading(fg_rgb, clamped_uv);
+
+    // 3D LUT trilinear lookup (half-texel centered) in uniform control flow
+    let lut_n = max(u.lut_params.x, 2.0);
+    let lut_scale = (lut_n - 1.0) / lut_n;
+    let lut_offset = 0.5 / lut_n;
+    let lut_coord = clamp(graded, vec3<f32>(0.0), vec3<f32>(1.0)) * lut_scale + vec3<f32>(lut_offset);
+    let lut_rgb = textureSample(lut_tex, tex_sampler, lut_coord).rgb;
+    if (u.flags.z == 1u && u.lut_params.y > 0.001) {
+        graded = mix(graded, lut_rgb, clamp(u.lut_params.y, 0.0, 1.0));
+    }
+
+    if (!in_bounds) {
         return bg;
     }
 
-    let fg_raw = textureSample(fg_tex, tex_sampler, src_uv);
-    let graded = apply_color_grading(fg_raw.rgb, src_uv);
-    let mask_a = eval_mask(src_uv);
+    let mask_a = eval_mask(clamped_uv);
     let src_alpha = clamp(fg_raw.a * u.transform_b.y * mask_a, 0.0, 1.0);
 
     let blended_rgb = apply_blend_mode(bg.rgb, graded, u.flags.x);
