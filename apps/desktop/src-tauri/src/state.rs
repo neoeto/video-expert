@@ -72,6 +72,7 @@ impl AppState {
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let epoch = self.audio.begin_session(clamped);
         {
             let mut pb = self.playback.lock();
             pb.playing = true;
@@ -80,25 +81,39 @@ impl AppState {
             pb.stop_flag = Some(Arc::clone(&stop_flag));
         }
 
-        self.audio.start(clamped);
+        if !self.audio.has_hardware_output() {
+            self.audio.activate_session(epoch);
+            return;
+        }
 
         let project_arc = Arc::clone(&self.project);
         let media_arc = Arc::clone(&self.media);
         let audio_arc = Arc::clone(&self.audio);
-        let sample_rate = audio_arc.sample_rate();
+        let sample_rate = audio_arc.sample_rate().max(8_000);
 
-        // Dedicated real-time audio mixer feeder pumping lock-free ring buffer
+        // Dedicated real-time audio mixer feeder pumping epoch-tagged frames into the ring buffer.
+        // We keep ~250ms buffered ahead (inside a 2s ring buffer) so playback stays glitch-free
+        // while leaving ample headroom for instantaneous seek/restart without waiting for drain.
         std::thread::spawn(move || {
-            let mut cursor_us = clamped;
             let block_frames = (sample_rate as usize / 25).max(512); // ~40ms blocks
-            let block_us = ((block_frames as i128 * 1_000_000) / sample_rate as i128) as TimeUs;
+            let target_buffer_frames = ((sample_rate as usize) / 4).max(block_frames * 3);
+            let mut frames_mixed: u64 = 0;
+            let mut activated = false;
 
-            while !stop_flag.load(Ordering::Acquire) {
+            while !stop_flag.load(Ordering::Acquire) && audio_arc.current_epoch() == epoch {
+                let cursor_us = clamped
+                    + ((frames_mixed as i128 * 1_000_000) / sample_rate as i128) as TimeUs;
                 let total_dur = project_arc.lock().duration_us();
                 if cursor_us >= total_dur {
+                    if !activated {
+                        audio_arc.activate_session(epoch);
+                    }
                     break;
                 }
-                if audio_arc.vacant_stereo_frames() >= block_frames {
+
+                let buffered = audio_arc.buffered_frames_for_epoch(epoch);
+                if buffered < target_buffer_frames && audio_arc.vacant_stereo_frames() >= block_frames
+                {
                     let proj_snapshot = project_arc.lock().clone();
                     let samples = mix_audio_block(
                         &proj_snapshot,
@@ -107,10 +122,22 @@ impl AppState {
                         block_frames,
                         sample_rate,
                     );
-                    audio_arc.push_stereo_samples(&samples);
-                    cursor_us += block_us;
+                    if stop_flag.load(Ordering::Acquire) || audio_arc.current_epoch() != epoch {
+                        break;
+                    }
+                    let pushed = audio_arc.push_stereo_frames_for_epoch(epoch, &samples);
+                    if pushed == 0 {
+                        break;
+                    }
+                    frames_mixed += pushed as u64;
+                    if !activated {
+                        // Start the hardware clock only once the first block at `clamped` is queued
+                        // so A/V never drifts if initial audio decode/mix takes a few milliseconds.
+                        audio_arc.activate_session(epoch);
+                        activated = true;
+                    }
                 } else {
-                    std::thread::sleep(Duration::from_millis(8));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
         });

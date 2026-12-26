@@ -23,6 +23,7 @@ interface EditorState {
   durationUs: TimeUs;
   playheadUs: TimeUs;
   playing: boolean;
+  playbackOpId: number;
   selectedClipId: string | null;
   selectedTrackId: string | null;
   zoomPxPerSec: number;
@@ -74,6 +75,17 @@ interface EditorState {
 
 const loadingWaveforms = new Set<string>();
 const loadingThumbs = new Set<string>();
+
+let playbackQueue: Promise<void> = Promise.resolve();
+
+function enqueuePlaybackOp<T>(op: () => Promise<T>): Promise<T> {
+  const next = playbackQueue.then(op, op);
+  playbackQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
 
 function createBrowserFallbackProject(): Project {
   return {
@@ -133,6 +145,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   durationUs: 0,
   playheadUs: 0,
   playing: false,
+  playbackOpId: 0,
   selectedClipId: null,
   selectedTrackId: null,
   zoomPxPerSec: 90,
@@ -198,7 +211,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   async newProject(name = "未命名工程") {
     if (!isTauriRuntime()) return;
     const snap = await api.newProject(name);
-    set({ playheadUs: 0, playing: false, selectedClipId: null });
+    set((s) => ({
+      playheadUs: 0,
+      playing: false,
+      playbackOpId: s.playbackOpId + 1,
+      selectedClipId: null,
+    }));
     get().applySnapshot(snap);
     get().showToast("已新建空白工程", "success");
   },
@@ -209,7 +227,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const path = await api.pickOpenProject();
       if (!path) return;
       const snap = await api.openProject(path);
-      set({ playheadUs: 0, playing: false, selectedClipId: null });
+      set((s) => ({
+        playheadUs: 0,
+        playing: false,
+        playbackOpId: s.playbackOpId + 1,
+        selectedClipId: null,
+      }));
       get().applySnapshot(snap);
       get().showToast("工程已加载", "success");
     } catch (e) {
@@ -377,35 +400,46 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   setPlayhead(timeUs) {
     const clamped = Math.max(0, Math.round(timeUs));
+    const nextOpId = get().playbackOpId + 1;
     if (get().playing && isTauriRuntime()) {
-      void api.pausePlayback();
-      set({ playing: false, playheadUs: clamped });
+      set({ playing: false, playheadUs: clamped, playbackOpId: nextOpId });
+      void enqueuePlaybackOp(() => api.pausePlayback());
     } else {
-      set({ playheadUs: clamped });
+      set({ playheadUs: clamped, playbackOpId: nextOpId });
     }
   },
 
   setPlaying(playing) {
-    set({ playing });
+    set((s) => ({ playing, playbackOpId: s.playbackOpId + 1 }));
   },
 
   async togglePlay() {
     const { playing, playheadUs, durationUs } = get();
     if (!isTauriRuntime()) {
-      set({ playing: !playing });
+      set((s) => ({ playing: !s.playing, playbackOpId: s.playbackOpId + 1 }));
       return;
     }
     if (playing) {
-      const status = await api.pausePlayback();
-      set({ playing: false, playheadUs: status.timeUs });
+      const opId = get().playbackOpId + 1;
+      set({ playing: false, playbackOpId: opId });
+      const status = await enqueuePlaybackOp(() => api.pausePlayback());
+      if (get().playbackOpId === opId) {
+        set({ playing: false, playheadUs: status.timeUs });
+      }
     } else {
       if (durationUs <= 0) {
         get().showToast("时间轴为空，请先添加素材", "info");
         return;
       }
+      const opId = get().playbackOpId + 1;
       const start = playheadUs >= durationUs - 50_000 ? 0 : playheadUs;
-      await api.startPlayback(start);
-      set({ playing: true, playheadUs: start });
+      set({ playbackOpId: opId });
+      await enqueuePlaybackOp(() => api.startPlayback(start));
+      if (get().playbackOpId === opId) {
+        set({ playing: true, playheadUs: start });
+      } else {
+        void enqueuePlaybackOp(() => api.pausePlayback());
+      }
     }
   },
 

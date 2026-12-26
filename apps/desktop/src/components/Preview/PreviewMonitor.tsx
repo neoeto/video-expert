@@ -124,9 +124,11 @@ export function PreviewMonitor() {
     const tick = async () => {
       if (!active) return;
       if (isTauriRuntime()) {
+        const opId = useEditorStore.getState().playbackOpId;
         try {
           const status = await api.getPlaybackStatus();
-          if (!active) return;
+          const cur = useEditorStore.getState();
+          if (!active || !cur.playing || cur.playbackOpId !== opId) return;
           useEditorStore.setState({ playheadUs: status.timeUs });
           void renderFrameAt(status.timeUs);
           if (!status.playing) {
