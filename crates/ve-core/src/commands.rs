@@ -11,7 +11,7 @@ use crate::time::TimeUs;
 const MIN_CLIP_DURATION_US: TimeUs = 50_000; // 50ms
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum EditCommand {
     ImportAsset {
         asset: MediaAsset,
@@ -712,4 +712,75 @@ pub fn apply_command(project: &mut Project, cmd: EditCommand) -> CoreResult<Edit
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_camel_case_edit_commands() {
+        let cmd: EditCommand = serde_json::from_str(
+            r#"{
+                "type": "addClipFromAsset",
+                "assetId": "asset-1",
+                "trackId": null,
+                "timelineStartUs": 1500000
+            }"#,
+        )
+        .expect("should deserialize addClipFromAsset with camelCase fields");
+
+        match cmd {
+            EditCommand::AddClipFromAsset {
+                asset_id,
+                track_id,
+                timeline_start_us,
+            } => {
+                assert_eq!(asset_id, "asset-1");
+                assert_eq!(track_id, None);
+                assert_eq!(timeline_start_us, 1_500_000);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let move_cmd: EditCommand = serde_json::from_str(
+            r#"{
+                "type": "moveClip",
+                "clipId": "clip-1",
+                "targetTrackId": "track-2",
+                "newStartUs": 500000
+            }"#,
+        )
+        .expect("should deserialize moveClip with camelCase fields");
+
+        assert!(matches!(
+            move_cmd,
+            EditCommand::MoveClip {
+                clip_id,
+                target_track_id,
+                new_start_us: 500_000,
+            } if clip_id == "clip-1" && target_track_id == "track-2"
+        ));
+
+        let trim_cmd: EditCommand = serde_json::from_str(
+            r#"{
+                "type": "trimClip",
+                "clipId": "clip-1",
+                "newStartUs": 100000,
+                "newDurationUs": 2000000,
+                "newSourceInUs": 50000
+            }"#,
+        )
+        .expect("should deserialize trimClip with camelCase fields");
+
+        assert!(matches!(
+            trim_cmd,
+            EditCommand::TrimClip {
+                new_start_us: 100_000,
+                new_duration_us: 2_000_000,
+                new_source_in_us: 50_000,
+                ..
+            }
+        ));
+    }
 }
