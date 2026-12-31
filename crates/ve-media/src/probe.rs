@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,6 +7,20 @@ use uuid::Uuid;
 use ve_core::{FrameRate, MediaAsset, MediaKind, seconds_to_us};
 
 use crate::error::{MediaError, MediaResult};
+
+/// Creates a `Command` that suppresses console window popups on Windows
+/// (where the GUI app runs with `windows_subsystem = "windows"`).
+pub fn new_hidden_command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 pub fn find_ffprobe_binary() -> MediaResult<PathBuf> {
     find_binary("ffprobe")
@@ -54,7 +69,11 @@ fn find_binary(name: &str) -> MediaResult<PathBuf> {
             return Ok(cand.clone());
         }
     }
-    if Command::new(&bin_filename).arg("-version").output().is_ok() {
+    if new_hidden_command(&bin_filename)
+        .arg("-version")
+        .output()
+        .is_ok()
+    {
         return Ok(PathBuf::from(bin_filename));
     }
     Err(MediaError::BinaryNotFound(name.to_string()))
@@ -144,7 +163,7 @@ pub fn probe_media(path: &Path) -> MediaResult<MediaAsset> {
     }
 
     let ffprobe = find_ffprobe_binary()?;
-    let output = Command::new(ffprobe)
+    let output = new_hidden_command(ffprobe)
         .args([
             "-v",
             "quiet",

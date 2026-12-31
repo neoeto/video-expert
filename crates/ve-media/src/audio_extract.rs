@@ -1,11 +1,10 @@
 use std::path::PathBuf;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use ve_core::{TimeUs, us_to_seconds};
 
 use crate::error::{MediaError, MediaResult};
-use crate::probe::find_ffmpeg_binary;
+use crate::probe::{find_ffmpeg_binary, new_hidden_command};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,7 +97,7 @@ pub fn extract_audio_file(opts: &AudioExtractOptions) -> MediaResult<()> {
     }
 
     let ffmpeg = find_ffmpeg_binary()?;
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = new_hidden_command(ffmpeg);
     cmd.args(["-y", "-v", "error"]);
 
     if let Some(start_us) = opts.start_us {

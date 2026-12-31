@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -10,7 +10,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 use ve_audio::mix_audio_block;
 use ve_core::{FrameRate, Project, evaluate_timeline};
-use ve_media::{AudioExportFormat, MediaManager, find_ffmpeg_binary};
+use ve_media::{AudioExportFormat, MediaManager, find_ffmpeg_binary, new_hidden_command};
 use ve_render::GpuCompositor;
 
 #[derive(Debug, Error)]
@@ -152,7 +152,7 @@ where
     let abr = format!("{}k", config.audio_bitrate_kbps.clamp(64, 512));
 
     let spawn_ffmpeg = |vcodec: &str| -> std::io::Result<std::process::Child> {
-        let mut cmd = Command::new(&ffmpeg);
+        let mut cmd = new_hidden_command(&ffmpeg);
         cmd.args([
             "-y",
             "-v",
@@ -197,6 +197,7 @@ where
         ])
         .arg(&config.output_path)
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped());
         cmd.spawn()
     };
@@ -372,7 +373,7 @@ where
     let ffmpeg = find_ffmpeg_binary()?;
     let br = format!("{}k", config.bitrate_kbps.clamp(64, 512));
 
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = new_hidden_command(ffmpeg);
     cmd.args([
         "-y",
         "-v",
@@ -403,6 +404,7 @@ where
     }
     cmd.arg(&config.output_path)
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;

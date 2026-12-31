@@ -11,4 +11,4 @@ pub use audio_extract::{
 pub use error::{MediaError, MediaResult};
 pub use ffi::{NativeVideoDecoder, decode_audio_all_f32};
 pub use manager::MediaManager;
-pub use probe::{find_ffmpeg_binary, find_ffprobe_binary, probe_media};
+pub use probe::{find_ffmpeg_binary, find_ffprobe_binary, new_hidden_command, probe_media};
